@@ -60,6 +60,12 @@ _CARD_Y = (.317, .462, .608, .753)
 def _match_name(lines: list[str]) -> str | None:
     # First search exact known titles. OCR lines on one card are isolated from
     # the side panel, avoiding false matches on the player's current stats.
+    # A title line wins over names mentioned in a description ("high Area").
+    for line in lines:
+        title = re.sub(r"[^a-z0-9']+", " ", line.lower()).strip()
+        for name in BASE_VALUE:
+            if title == re.sub(r"[^a-z0-9']+", " ", name.lower()).strip():
+                return _ALIASES.get(name, name)
     text = re.sub(r"[^a-z0-9']+", " ", " ".join(lines).lower()).strip()
     for name in sorted(BASE_VALUE, key=len, reverse=True):
         key = re.sub(r"[^a-z0-9']+", " ", name.lower()).strip()
