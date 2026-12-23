@@ -15,6 +15,7 @@ import uuid
 
 import cv2
 
+import stop_request
 from scene_policy import MOVES, ScreenSpaceDodge, gameplay_hud_visible, pause_menu_visible
 from game_bridge import VampireSurvivorsBridge
 from xp_reward import (
@@ -228,6 +229,7 @@ def start_configured_run(
     unlock_back_last_attempt = 0.0
     last_message = None
     while time.monotonic() < deadline:
+        stop_request.check()
         if not bridge.is_foreground():
             message = "focus-required: click Vampire Survivors; waiting without input"
             if reporter is not None:
@@ -414,6 +416,7 @@ def return_to_title_after_death(
     splash_clicked = False
     last_message = None
     while time.monotonic() < deadline:
+        stop_request.check()
         if not bridge.is_foreground():
             message = "restart: focus the game; waiting without input"
             if reporter is not None:
@@ -629,6 +632,7 @@ def main() -> None:
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
 
+    stop_request.clear()
     screen_reporter = ScreenStatusReporter(args.report_path)
     screen_reporter.publish(None, "starting")
     bridge = VampireSurvivorsBridge()
@@ -765,6 +769,7 @@ def main() -> None:
         ready_deadline = time.monotonic() + args.focus_timeout
         waiting_message = None
         while True:
+            stop_request.check()
             if time.monotonic() >= ready_deadline:
                 raise RuntimeError(
                     "Vampire Survivors did not reach foreground active play "
@@ -831,6 +836,7 @@ def main() -> None:
         end_choice_deadline: float | None = None
         print("elapsed_s,xp_fill,health_fill,action,danger,kills,kill_reward,xp_reward,level_reward,chest_reward,lamp_reward,chicken_reward,damage_penalty,total,state", flush=True)
         while True:
+            stop_request.check()
             if args.control and not bridge.is_foreground():
                 screen_reporter.publish(None, "focus-required")
                 bridge.release_all()
@@ -1168,4 +1174,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("stopped: progress saved", flush=True)
+        raise SystemExit(130)

@@ -6,7 +6,6 @@ import json
 import math
 import os
 from pathlib import Path
-import signal
 import shutil
 import subprocess
 import threading
@@ -14,9 +13,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 import learning_check
+import stop_request
+
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import ctypes
+
+    import psutil
 
 ROOT = Path(__file__).parent.resolve()
 DEFAULT_REPORT = ROOT / "data" / "training-progress.jsonl"
+VENV_PYTHON = ROOT / (".venv/Scripts/python.exe" if WINDOWS else ".venv/bin/python")
+SETUP_SCRIPT = "setup_windows.ps1" if WINDOWS else "bash setup_linux.sh"
 PID_FILE = ROOT / "data" / "trainer.pid"
 LOG_FILE = ROOT / "data" / "trainer-console.log"
 HTML = (ROOT / "status.html").read_bytes()
@@ -33,9 +41,14 @@ def trainer_pid() -> int | None:
         return TRAINER.pid
     try:
         pid = int(PID_FILE.read_text().strip())
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(bytes([0]), b" ").decode(errors="replace")
-        cwd = Path(f"/proc/{pid}/cwd").resolve()
-    except (OSError, ValueError):
+        if WINDOWS:
+            process = psutil.Process(pid)
+            cmdline = " ".join(process.cmdline())
+            cwd = Path(process.cwd()).resolve()
+        else:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(bytes([0]), b" ").decode(errors="replace")
+            cwd = Path(f"/proc/{pid}/cwd").resolve()
+    except (OSError, ValueError, *((psutil.Error,) if WINDOWS else ())):
         return None
     if cwd == ROOT and any(script in cmdline for script in ("train_agent.py", "learning_check.py")):
         return pid
@@ -43,7 +56,10 @@ def trainer_pid() -> int | None:
 
 
 def game_running() -> bool:
-    """Detect the Steam/Proton game process without running a shell command."""
+    """Detect the game process without running a shell command."""
+    if WINDOWS:
+        return any((process.info["name"] or "").lower() == "vampiresurvivors.exe"
+                   for process in psutil.process_iter(["name"]))
     try:
         entries = Path("/proc").iterdir()
         for entry in entries:
@@ -64,6 +80,12 @@ def launch_game() -> tuple[bool, str]:
     with LOCK:
         if game_running():
             return False, "Vampire Survivors is already running."
+        if WINDOWS:
+            try:
+                os.startfile("steam://rungameid/1794680")
+            except OSError as exc:
+                return False, f"Could not start Steam: {exc}"
+            return True, "Steam was asked to launch Vampire Survivors. The game may take a moment to open."
         steam = shutil.which("steam") or next(
             (str(candidate) for candidate in (
                 Path("/usr/games/steam"), Path("/usr/bin/steam"),
@@ -72,7 +94,7 @@ def launch_game() -> tuple[bool, str]:
             None,
         )
         if not steam:
-            return False, "Steam was not found on this VM."
+            return False, "Steam was not found on this computer."
         try:
             GAME_LAUNCH = subprocess.Popen(
                 [steam, "steam://rungameid/1794680"],
@@ -126,6 +148,15 @@ def quit_game() -> tuple[bool, str]:
     """Ask the visible game window to close cleanly; never kill its process."""
     if not game_running():
         return False, "Vampire Survivors is not running."
+    if WINDOWS:
+        user32 = ctypes.WinDLL("user32")
+        user32.FindWindowW.restype = ctypes.c_void_p
+        user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                        ctypes.c_void_p, ctypes.c_void_p]
+        window = user32.FindWindowW(None, "Vampire Survivors")
+        if window and user32.PostMessageW(window, 0x0010, None, None):  # WM_CLOSE
+            return True, "Close requested. Vampire Survivors should exit cleanly."
+        return False, "Could not find the visible game window; the game was left running."
     wmctrl = shutil.which("wmctrl")
     if not wmctrl:
         return False, "wmctrl was not found; the game was left running."
@@ -191,8 +222,8 @@ def start_trainer(report: Path, *, check: bool = False) -> tuple[bool, str]:
     with LOCK:
         if trainer_pid() is not None:
             return False, "Trainer is already running."
-        if not os.access(ROOT / ".venv/bin/python", os.X_OK):
-            return False, "Trainer environment is missing. Run bash setup_linux.sh first."
+        if not os.access(VENV_PYTHON, os.X_OK):
+            return False, f"Trainer environment is missing. Run {SETUP_SCRIPT} first."
         if check and not learning_check.CHECKPOINT.is_file():
             return False, "The learning check needs a saved DQN checkpoint. Run training first."
         if check and not game_running():
@@ -200,17 +231,20 @@ def start_trainer(report: Path, *, check: bool = False) -> tuple[bool, str]:
         try:
             report = report.absolute()
             if check:
-                command = [str(ROOT / ".venv/bin/python"), "-B", "-u", str(ROOT / "learning_check.py")]
+                command = [str(VENV_PYTHON), "-B", "-u", str(ROOT / "learning_check.py")]
             else:
                 report.parent.mkdir(parents=True, exist_ok=True)
-                command = ["bash", str(ROOT / "run-local.sh"),
-                           "--full-run", "--deep-learning", "--report-path", str(report)]
+                launcher = ([str(VENV_PYTHON), "-B", "-u", str(ROOT / "train_agent.py")]
+                            if WINDOWS else ["bash", str(ROOT / "run-local.sh")])
+                command = [*launcher, "--full-run", "--deep-learning", "--report-path", str(report)]
+            stop_request.clear()
             LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
             with LOG_FILE.open("ab") as output:
                 TRAINER = subprocess.Popen(
                     command,
                     cwd=ROOT, stdout=output, stderr=subprocess.STDOUT,
                     start_new_session=True,
+                    env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                 )
         except OSError as exc:
             return False, f"Could not start the trainer: {exc}"
@@ -227,8 +261,8 @@ def stop_trainer() -> tuple[bool, str]:
     if pid is None:
         return False, "Trainer is not running."
     try:
-        os.killpg(pid, signal.SIGINT)
-    except (ProcessLookupError, PermissionError):
+        stop_request.request()
+    except OSError:
         return False, "Could not signal the trainer."
     return True, "Stop requested. The trainer is saving its checkpoint."
 

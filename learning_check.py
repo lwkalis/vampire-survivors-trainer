@@ -9,7 +9,10 @@ import re
 import shutil
 from statistics import median
 import subprocess
+import sys
 import uuid
+
+import stop_request
 
 
 ROOT = Path(__file__).resolve().parent
@@ -63,8 +66,10 @@ def summarize(report: Path, target: int) -> dict:
 
 
 def run_phase(report: Path, checkpoint: Path, policy_dir: Path, target: int, *, evaluate: bool) -> int:
+    launcher = ([sys.executable, "-B", "-u", str(ROOT / "train_agent.py")]
+                if os.name == "nt" else ["bash", str(ROOT / "run-local.sh")])
     command = [
-        "bash", str(ROOT / "run-local.sh"),
+        *launcher,
         "--evaluate" if evaluate else "--full-run",
         "--deep-learning", "--max-runs", str(target),
         "--report-path", str(report),
@@ -119,6 +124,8 @@ def main() -> int:
                                    target, evaluate=evaluate)
             finally:
                 state["results"][phase] = summarize(report, target)
+            if status == 130:
+                raise KeyboardInterrupt
             if status or state["results"][phase]["completed"] != target:
                 raise RuntimeError(f"The {phase} phase ended before completing {target} runs.")
         state["status"] = "complete"

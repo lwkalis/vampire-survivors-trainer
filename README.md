@@ -42,7 +42,13 @@ Train with:
 .\.venv\Scripts\python.exe -B -u .\train_agent.py --full-run --deep-learning
 ```
 
-The dashboard and its learning check are Linux-only for now.
+To watch from a phone or another computer on your network, start the dashboard and open `http://<this-pc-address>:8765/` there (allow it through Windows Firewall on private networks):
+
+```powershell
+.\.venv\Scripts\python.exe -B .\status_server.py
+```
+
+Clicking another window on the training PC takes focus from the game and ends the session, so watch from a second device. Use `--host 127.0.0.1` to keep the dashboard off the network.
 
 ## LAN dashboard
 
