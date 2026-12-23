@@ -25,10 +25,11 @@ from xp_reward import (
     treasure_overlay_candidate, xp_bar_fill,
 )
 from upgrade_policy import (
-    GoldCounter, KillCounter, UpgradeLearner, card_click_position, read_cards, read_game_over_heading,
+    GoldCounter, KillCounter, card_click_position, read_cards, read_game_over_heading,
     read_game_timer_seconds,
     read_screen_ocr, read_screen_text,
 )
+from upgrade_learner import UpgradeLearner
 
 
 DATA_PATH = Path(__file__).parent / "data" / "vision_policy.json"
@@ -662,6 +663,7 @@ def main() -> None:
         evidence_run_dir.mkdir(parents=True, exist_ok=True)
     run_picks: list[str] = []
     run_levels = 0
+    last_offer: tuple[list[str | None], float] = ([], float("-inf"))
     run_chests = 0
     run_xp = 0.0
     counts, means = load_stats(movement_stats)
@@ -1092,6 +1094,7 @@ def main() -> None:
                     evidence_run_dir = args.evidence_dir / run_id
                     evidence_run_dir.mkdir(parents=True, exist_ok=True)
                     run_picks = []
+                    upgrades.new_run()
                     run_levels = 0
                     run_chests = 0
                     run_xp = 0.0
@@ -1124,12 +1127,20 @@ def main() -> None:
 
             if level_up and args.full_run:
                 bridge.release_all()
-                run_levels += 1
                 cards, raw = read_cards(frame)
-                choice_index = upgrades.choose(cards, raw)
+                if cards == last_offer[0] and now - last_offer[1] < 3.0:
+                    # The same cards again means the last click was missed.
+                    upgrades.undo_choice()
+                    run_picks.pop()
+                else:
+                    run_levels += 1
+                last_offer = (cards, time.monotonic())
+                choice_index = upgrades.choose(
+                    cards, raw, seconds=elapsed, explore=learning_enabled,
+                )
                 chosen = cards[choice_index]
                 print(
-                    f"upgrade-cards:{json.dumps({'cards': cards, 'raw': raw}, ensure_ascii=False)}",
+                    f"upgrade-cards:{json.dumps({'cards': cards, 'raw': raw, 'values': upgrades.last_values}, ensure_ascii=False)}",
                     flush=True,
                 )
                 print(f"upgrade-choice:slot={choice_index + 1},name={chosen or 'OCR-unknown'}", flush=True)

@@ -24,6 +24,8 @@ The trainer saves its DQN checkpoint and policy data under `data/`. Those runtim
 
 The DQN sees a color view of the area around the character, plus its health. While it explores, it holds each random direction for one to two seconds or follows the built-in dodge rules. A model saved by an older version has a different shape and is not loaded; training starts a new file and leaves the old one in `data/`.
 
+Upgrade choices are learned too, separately from movement. After each run, every pick is scored by how much longer the run lasted than others that got that far, taking into account what was already owned. The first picks follow a rough ranking and the known weapon evolutions. Results are kept in `data/upgrade_history.jsonl`.
+
 To check the learning code without the game, run `python check_learning.py` from the project environment.
 
 ## Windows

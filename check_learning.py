@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from dqn_policy import DeathWatch, State, Transition, VisualDQN, player_view
+from upgrade_learner import UpgradeLearner, features
 from upgrade_policy import _match_name
 from xp_reward import XPRewardTracker
 
@@ -108,11 +109,45 @@ def check_upgrade_names() -> None:
         assert _match_name(card.split(" | ")) == expected, (card, _match_name(card.split(" | ")))
 
 
+def check_upgrade_learning() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        learner = UpgradeLearner(Path(folder), seed=1)
+        offer = ["Spinach", "Bracer"]
+        assert offer[learner.choose(offer, explore=False)] == "Spinach"  # Ranked higher at first.
+        learner.undo_choice()
+        assert learner.build == {"Garlic": 1} and not learner.choices
+
+        # Runs with Bracer last much longer, so it must overtake Spinach.
+        for number in range(20):
+            learner.new_run()
+            learner.choose([offer[number % 2]], seconds=20.0)
+            learner.record_run({"seconds": 600.0 if number % 2 else 200.0})
+        for current in (learner, UpgradeLearner(Path(folder))):  # Also after a restart.
+            current.new_run()
+            assert offer[current.choose(offer, explore=False)] == "Bracer"
+
+        # A partner of an owned weapon counts as an evolution, and chests that
+        # raised a level show up in the card text.
+        assert "evolves:Garlic+Pummarola" in features("Pummarola", {"Garlic": 1})
+        assert "evolves" not in features("Pummarola", {"Whip": 1})
+        learner.new_run()
+        learner.choose(["Garlic", None], ["Garlic | level : 5 | Base", "?"], explore=False)
+        assert learner.build["Garlic"] in (4, 5)
+
+    # Runs saved by older versions list only the picks.
+    with tempfile.TemporaryDirectory() as folder:
+        history = Path(folder) / "upgrade_history.jsonl"
+        history.write_text('{"seconds": 200, "picks": ["Whip", "Unknown card slot 3", "Whip"]}\n'
+                           'damaged\n{"seconds": 300, "picks": ["Armor"]}\n')
+        assert len(UpgradeLearner(Path(folder)).runs) == 2
+
+
 def main() -> None:
     check_replay_and_target()
     check_death()
     check_exploration()
     check_upgrade_names()
+    check_upgrade_learning()
     print("learning checks passed")
 
 

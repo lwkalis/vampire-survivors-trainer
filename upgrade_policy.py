@@ -1,4 +1,4 @@
-"""OCR and outcome-informed ranking for Vampire Survivors level-up cards."""
+"""OCR for Vampire Survivors level-up cards and gameplay counters."""
 
 from __future__ import annotations
 
@@ -6,9 +6,7 @@ import difflib
 import csv
 import io
 import json
-import math
 import os
-import random
 import re
 import subprocess
 import tempfile
@@ -23,11 +21,9 @@ from xp_reward import six_choice_grid_visible, weapon_selection_grid_visible
 
 
 ROOT = Path(__file__).parent
-STATS_PATH = ROOT / "data" / "upgrade_policy.json"
-HISTORY_PATH = ROOT / "data" / "upgrade_history.jsonl"
 
-# Static priors favor survival, reliable damage, and leveling. Run evidence
-# updates these scores gradually; a few noisy games cannot overturn the priors.
+# The upgrade learner's starting belief: it favors survival, reliable damage,
+# and leveling until results from real runs say otherwise.
 BASE_VALUE = {
     "Laurel": 9.5, "Armor": 9.0, "Duplicator": 8.8, "Empty Tome": 8.6,
     "Pummarola": 8.4, "Garlic": 8.2, "Attractorb": 8.0, "Crown": 7.9,
@@ -47,7 +43,7 @@ BASE_VALUE = {
     "Bracer": 6.9, "Growth": 6.9, "Awake": 8.2, "Sarabande of Healing": 8.0,
     "Clover": 6.3, "Stone Mask": 5.8, "Silver Ring": 6.2,
     "Gold Ring": 4.0, "Metaglio Left": 6.8, "Metaglio Right": 3.8,
-    "Skull O'Maniac": 2.8, "Torrona's Box": 4.3, "Curse": 2.0,
+    "Skull O'Maniac": 2.8, "Torrona's Box": 4.3, "Karoma's Mana": 6.5, "Curse": 2.0,
     "Greed": 3.8, "Move Speed": 5.8, "Recovery": 6.5,
     "Max Health": 6.4, "Might": 7.2, "Area": 6.9, "Amount": 8.7,
     "Cooldown": 8.5, "Duration": 6.7, "Magnet": 7.4,
@@ -393,80 +389,6 @@ def read_game_timer_seconds(frame: np.ndarray, *, maximum: float | None = None) 
 def read_screen_text(frame: np.ndarray) -> str:
     """Read all visible text on a game screen."""
     return read_screen_ocr(frame)[0]
-
-
-class UpgradeLearner:
-    """Rank visible cards and learn shared outcome associations across runs."""
-
-    def __init__(self, policy_dir: Path | None = None) -> None:
-        self.stats: dict[str, dict[str, float]] = {}
-        self.stats_path = policy_dir / STATS_PATH.name if policy_dir else STATS_PATH
-        self.history_path = policy_dir / HISTORY_PATH.name if policy_dir else HISTORY_PATH
-        try:
-            saved = json.loads(self.stats_path.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
-                self.stats = saved
-        except (OSError, ValueError, TypeError):
-            pass
-
-    def choose(self, cards: list[str | None], raw: list[str] | None = None) -> int:
-        raw = raw or []
-        is_new = [bool(re.search(r"\bnew\b", raw[i], re.IGNORECASE))
-                  if i < len(raw) else False for i in range(len(cards))]
-        available = [i for i, name in enumerate(cards) if name]
-        owned = [i for i in available if not is_new[i]]
-        if owned:
-            available = owned
-        else:
-            # OCR can read a card's New! badge even when it misses the title.
-            # Prefer a readable non-new card over a new weapon in that case.
-            readable_owned = [i for i in range(len(cards))
-                              if i < len(raw) and raw[i].strip() and not is_new[i]]
-            if readable_owned:
-                return random.choice(readable_owned)
-        if not available:
-            # Never systematically favor the top card when OCR misses every
-            # title. Selection remains unbiased until the OCR can identify it.
-            return random.randrange(len(cards)) if cards else 0
-        total = sum(float(item.get("count", 0)) for item in self.stats.values())
-        def score(index: int) -> float:
-            name = cards[index]
-            assert name is not None
-            item = self.stats.get(name, {})
-            count = float(item.get("count", 0))
-            mean = float(item.get("mean", .5))
-            exploration = .45 * math.sqrt(math.log(total + 2) / (count + 1))
-            learned = .70 * (mean - .5)
-            return BASE_VALUE.get(name, 5.0) + learned + min(exploration, .7)
-        best = max(score(index) for index in available)
-        tied = [index for index in available if abs(score(index) - best) < 1e-9]
-        return random.choice(tied)
-
-    def record_run(self, run: dict[str, object]) -> None:
-        reported_picks = sorted(set(str(x) for x in run.get("picks", []) if x))
-        # Keep OCR misses in history for debugging, but don't train a shared
-        # preference for a slot number whose actual upgrade title is unknown.
-        picks = [name for name in reported_picks
-                 if not name.lower().startswith("unknown card slot ")]
-        seconds = float(run.get("seconds", 0))
-        levels = float(run.get("levels", 0))
-        chests = float(run.get("chests", 0))
-        # A bounded terminal score includes survival, progression, and chest
-        # collection. It is a comparative training signal, not a game rating.
-        outcome = min(1.0, max(0.0, .62 * min(seconds / 900.0, 1.0)
-                               + .23 * min(levels / 30.0, 1.0)
-                               + .15 * min(chests / 10.0, 1.0)))
-        for name in picks:
-            item = self.stats.setdefault(name, {"count": 0, "mean": .5})
-            n = float(item.get("count", 0)) + 1
-            item["mean"] = float(item.get("mean", .5)) + (outcome - float(item.get("mean", .5))) / n
-            item["count"] = n
-        self.stats_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.stats_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.stats, indent=2, sort_keys=True), encoding="utf-8")
-        temporary.replace(self.stats_path)
-        with self.history_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({**run, "outcome": outcome}, sort_keys=True) + "\n")
 
 
 def card_click_y(index: int) -> float:

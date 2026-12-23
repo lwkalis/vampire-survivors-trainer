@@ -108,7 +108,7 @@ def main() -> int:
         shutil.copyfile(baseline, trained)
         for policy_dir in (frozen_policy, training_policy):
             policy_dir.mkdir()
-            for filename in ("vision_policy.json", "upgrade_policy.json"):
+            for filename in ("vision_policy.json", "upgrade_history.jsonl"):
                 source = DATA / filename
                 if source.is_file():
                     shutil.copyfile(source, policy_dir / filename)
