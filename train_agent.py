@@ -153,6 +153,46 @@ def _label_key(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", text.casefold())
 
 
+def is_game_over_text(text: str) -> bool:
+    """Recognize the Game Over heading, even with a few misread letters.
+
+    Enemies show through the lettering, so OCR may return "GAMEOVE1e".
+    """
+    key = _label_key(text)
+    if "gameover" in key or ("over" in key and "quit" in key):
+        return True
+    return any(difflib.SequenceMatcher(None, _label_key(line), "gameover").ratio() >= .75
+               for line in text.splitlines())
+
+
+class FrozenClock:
+    """Notice a run that ended without its Game Over screen being recognized.
+
+    In play the health bar is rarely hidden for long and the game clock always
+    runs. If the bar stays missing and the clock stands still, play is over.
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._missing_since: float | None = None
+        self._next_read = 0.0
+        self._clock: int | None = None
+
+    def check(self, frame, now: float, *, health_seen: bool) -> bool:
+        if health_seen:
+            self.reset()
+            return False
+        if self._missing_since is None:
+            self._missing_since = now
+        if now - self._missing_since < 6.0 or now < self._next_read:
+            return False
+        self._next_read = now + 4.0
+        previous, self._clock = self._clock, read_game_timer_seconds(frame)
+        return self._clock is not None and self._clock == previous
+
+
 def startup_screen_phase(screen: str) -> str:
     if "interestedinthis" in screen:
         return "unlock-menu"
@@ -246,9 +286,8 @@ def start_configured_run(
         else:
             frame = bridge.capture()
             if ScreenSpaceDodge.game_over_visible(frame):
-                screen = _label_key(read_screen_text(frame))
-                if ("gameover" in screen
-                        or ("over" in screen and "quit" in screen)):
+                screen = read_screen_text(frame)
+                if is_game_over_text(screen):
                     print("startup: Game Over found; returning to title", flush=True)
                     if reporter is not None:
                         reporter.publish(frame, "game-over", screen_text=screen)
@@ -314,7 +353,7 @@ def start_configured_run(
                 message = "startup: acknowledged the photosensitivity warning"
                 time.sleep(MENU_POST_CLICK_DELAY)
                 continue
-            if "gameover" in screen:
+            if is_game_over_text(screen_text):
                 print("startup: Game Over detected in OCR; returning to title", flush=True)
                 remaining = max(.1, deadline - time.monotonic())
                 return_to_title_after_death(bridge, remaining, reporter=reporter)
@@ -489,14 +528,12 @@ def return_to_title_after_death(
                     phase = "gameplay"
                 elif pause_visible:
                     phase = "pause-menu"
-                elif ("gameover" in over_heading or "gameover" in screen
-                      or ("over" in screen and "quit" in screen)):
+                elif "gameover" in over_heading or is_game_over_text(text):
                     phase = "game-over"
                 else:
                     phase = "unknown-screen"
                 reporter.publish(frame, phase, screen_text=text)
-            if (("gameover" in over_heading or "gameover" in screen
-                 or ("over" in screen and "quit" in screen))
+            if (("gameover" in over_heading or is_game_over_text(text))
                     and not (escape_tried and pause_visible)):
                 if quit_clicked:
                     if (click_ocr_label(bridge, frame, "Yes", ocr=ocr)
@@ -679,6 +716,7 @@ def main() -> None:
     tracker = XPRewardTracker()
     kill_counter = KillCounter()
     gold_counter = GoldCounter()
+    frozen_clock = FrozenClock()
     chest_detector = ChestPickupDetector(player_x=args.player_x, player_y=args.player_y)
     treasure_prompt_seen = False
     treasure_click_at = float("-inf")
@@ -706,9 +744,13 @@ def main() -> None:
             heading = _label_key(read_game_over_heading(frame))
             over_state_cache = "gameover" in heading
             if not over_state_cache:
-                text = _label_key(read_screen_text(frame))
-                over_state_cache = ("gameover" in text
-                                    or ("over" in text and "quit" in text))
+                over_state_cache = is_game_over_text(read_screen_text(frame))
+            if not over_state_cache and not pause_menu_visible(frame):
+                # The Quit button is easier to read than the heading.
+                height, width = frame.shape[:2]
+                button = frame[round(.60 * height):round(.76 * height),
+                               round(.40 * width):round(.60 * width)]
+                over_state_cache = _label_key(read_screen_text(button)) == "quit"
             over_text_checked_at = now
         return over_state_cache
 
@@ -897,6 +939,17 @@ def main() -> None:
             game_over = not (level_up or treasure) and confirmed_game_over(frame)
             paused = not (level_up or treasure or game_over) and pause_menu_visible(frame)
             active = not (level_up or treasure or game_over or paused) and gameplay_hud_visible(frame)
+            observed_health = (
+                health_bar_fill(frame, player_x=args.player_x, player_y=args.player_y)
+                if active else None
+            )
+            if active and args.full_run:
+                if frozen_clock.check(frame, now, health_seen=observed_health is not None):
+                    print("game-over: the game clock stopped without a readable Game Over screen",
+                          flush=True)
+                    active, game_over = False, True
+            else:
+                frozen_clock.reset()
             if args.control and not active:
                 bridge.release_all()
             if active or level_up or game_over:
@@ -935,10 +988,6 @@ def main() -> None:
                 click_treasure_prompt(treasure_state)
 
             if active or level_up or game_over or chest_collected:
-                observed_health = (
-                    health_bar_fill(frame, player_x=args.player_x, player_y=args.player_y)
-                    if active else None
-                )
                 new_kills = (kill_counter.sample(frame, now, final=game_over)
                              if active or game_over else 0)
                 lamp_event = bool(gold_counter.sample(frame, now, final=game_over)
