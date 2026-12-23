@@ -635,6 +635,7 @@ def main() -> None:
     dqn = None
     dqn_state = None
     pending_dqn: tuple[object, int] | None = None
+    carried_reward = 0.0  # Earned on menus while a move waits for its next frame.
     if args.deep_learning:
         from dqn_policy import DQN_MOVE_INDICES, VisualDQN
         dqn = VisualDQN(args.checkpoint)
@@ -736,7 +737,7 @@ def main() -> None:
         )
 
     def save_dqn() -> None:
-        dqn.save()
+        dqn.save(replay=True)
         print(f"deep-learning-saved: steps={dqn.steps}, updates={dqn.updates}, "
               f"checkpoint={dqn.checkpoint}", flush=True)
 
@@ -836,6 +837,7 @@ def main() -> None:
                 action = None
                 if focus_lost_since is None:
                     dqn_state = pending_dqn = None
+                    carried_reward = 0.0
                     tracker.reset()
                     focus_lost_since = time.monotonic()
                     print("focus-lost: movement released; checking whether play needs pausing", flush=True)
@@ -941,19 +943,26 @@ def main() -> None:
                         means[choice] += (total - means[choice]) / counts[choice]
                         policy.update_learning_stats(counts, means)
                 if dqn is not None:
-                    terminal = game_over or level_up or chest_prompt_event
+                    # Only death ends an episode. Level-up and chest menus
+                    # pause the run, so their reward is added to the move that
+                    # led there and it completes when play resumes.
                     if active:
                         dqn_state = (dqn.reset(frame) if dqn_state is None
                                      else dqn.advance(frame))
-                    elif terminal and pending_dqn is not None:
+                    elif game_over and pending_dqn is not None:
                         dqn_state = dqn.advance(frame)
-                    if pending_dqn is not None and (active or terminal):
-                        old_state, old_action = pending_dqn
-                        loss = dqn.observe(old_state, old_action, total, dqn_state, terminal)
-                        if loss is not None:
-                            print(f"dqn-update:steps={dqn.steps},updates={dqn.updates},"
-                                  f"loss={loss:.4f},epsilon={dqn.epsilon:.3f}", flush=True)
-                        pending_dqn = None
+                    if pending_dqn is not None:
+                        if active or game_over:
+                            old_state, old_action = pending_dqn
+                            loss = dqn.observe(old_state, old_action, carried_reward + total,
+                                               dqn_state, game_over)
+                            if loss is not None:
+                                print(f"dqn-update:steps={dqn.steps},updates={dqn.updates},"
+                                      f"loss={loss:.4f},epsilon={dqn.epsilon:.3f}", flush=True)
+                            pending_dqn = None
+                            carried_reward = 0.0
+                        else:
+                            carried_reward += total
                 if active or state != last_state:
                     write_progress_report(
                         args.report_path, "progress", run_id=run_id,
@@ -988,9 +997,6 @@ def main() -> None:
                 )
                 print(f"{elapsed:.2f},-,-,-,-,-,0,0,0,0,0,0,{state}", flush=True)
                 tracker.reset()
-            if not active:
-                dqn_state = pending_dqn = None
-
             if evidence_run_dir and (elapsed >= next_evidence or state != last_state):
                 output = evidence_run_dir / f"{elapsed:06.2f}-{state}.jpg"
                 if not cv2.imwrite(str(output), frame):
@@ -1074,6 +1080,7 @@ def main() -> None:
                     over_state_cache = False
                     dqn_state = None
                     pending_dqn = None
+                    carried_reward = 0.0
                     action = None
                     last_state = None
                     next_evidence = 0.0
@@ -1130,6 +1137,7 @@ def main() -> None:
                         bridge.release_all()
                         action = None
                         dqn_state = pending_dqn = None
+                        carried_reward = 0.0
                         tracker.reset()
                         previous_time = time.monotonic()
                         print(
