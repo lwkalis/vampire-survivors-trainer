@@ -167,6 +167,26 @@ def is_game_over_text(text: str) -> bool:
                for start in range(len(key) - 7))
 
 
+def quit_button_visible(frame) -> bool:
+    """Read only the Quit button, which is plainer than the Game Over heading."""
+    height, width = frame.shape[:2]
+    button = frame[round(.60 * height):round(.76 * height),
+                   round(.40 * width):round(.60 * width)]
+    return _label_key(read_screen_text(button)) == "quit"
+
+
+def game_over_on_screen(frame, text: str) -> bool:
+    """Decide from the screen and its OCR text whether the run has ended.
+
+    Every step that depends on Game Over uses this, so that one step cannot
+    end a run that the next step then fails to recognize.
+    """
+    return is_game_over_text(text) or (
+        ScreenSpaceDodge.game_over_visible(frame) and not pause_menu_visible(frame)
+        and quit_button_visible(frame)
+    )
+
+
 class FrozenClock:
     """Notice a run that ended without its Game Over screen being recognized.
 
@@ -289,7 +309,7 @@ def start_configured_run(
             frame = bridge.capture()
             if ScreenSpaceDodge.game_over_visible(frame):
                 screen = read_screen_text(frame)
-                if is_game_over_text(screen):
+                if game_over_on_screen(frame, screen):
                     print("startup: Game Over found; returning to title", flush=True)
                     if reporter is not None:
                         reporter.publish(frame, "game-over", screen_text=screen)
@@ -355,7 +375,7 @@ def start_configured_run(
                 message = "startup: acknowledged the photosensitivity warning"
                 time.sleep(MENU_POST_CLICK_DELAY)
                 continue
-            if is_game_over_text(screen_text):
+            if game_over_on_screen(frame, screen_text):
                 print("startup: Game Over detected in OCR; returning to title", flush=True)
                 remaining = max(.1, deadline - time.monotonic())
                 return_to_title_after_death(bridge, remaining, reporter=reporter)
@@ -525,47 +545,37 @@ def return_to_title_after_death(
             over_heading = ""
             if ScreenSpaceDodge.game_over_visible(frame):
                 over_heading = _label_key(read_game_over_heading(frame))
+            over = "gameover" in over_heading or game_over_on_screen(frame, text)
             if reporter is not None:
-                if gameplay_hud_visible(frame):
+                if over:
+                    phase = "game-over"
+                elif gameplay_hud_visible(frame):
                     phase = "gameplay"
                 elif pause_visible:
                     phase = "pause-menu"
-                elif "gameover" in over_heading or is_game_over_text(text):
-                    phase = "game-over"
                 else:
                     phase = "unknown-screen"
                 reporter.publish(frame, phase, screen_text=text)
-            if (("gameover" in over_heading or is_game_over_text(text))
-                    and not (escape_tried and pause_visible)):
+            if over and not (escape_tried and pause_visible):
                 if quit_clicked:
                     if (click_ocr_label(bridge, frame, "Yes", ocr=ocr)
                             or click_ocr_label(bridge, frame, "Confirm", ocr=ocr)
                             or click_ocr_label(bridge, frame, "Continue", ocr=ocr)
                             or click_ocr_label(bridge, frame, "Quit", ocr=ocr)):
                         message = "restart: confirmed quitting the run"
+                    elif quit_button_visible(frame):
+                        bridge.click_client(.50, .69)
+                        message = "restart: clicking Quit again"
                     else:
                         message = "restart: waiting for quit confirmation"
                 elif click_ocr_label(bridge, frame, "Quit", ocr=ocr):
                     quit_clicked = True
                     message = "restart: clicked Quit on Game Over"
-                elif "gameover" in over_heading:
-                    height, width = frame.shape[:2]
-                    quit_button = frame[round(.65 * height):round(.725 * height),
-                                        round(.425 * width):round(.575 * width)]
-                    quit_text, _ = read_screen_ocr(quit_button, white_text=True, page_mode=7)
-                    if _label_key(quit_text) == "quit":
-                        bridge.click_client(.50, .69)
-                        quit_clicked = True
-                        message = "restart: clicked Quit on Game Over"
-                    elif not escape_tried:
-                        bridge.pause_game()
-                        escape_tried = True
-                        message = "restart: checking whether Escape opens run options"
-                    elif not revive_clicked and click_ocr_label(bridge, frame, "Revive", (.5, .866), ocr):
-                        revive_clicked = True
-                        message = "restart: using Revive to reach run options"
-                    else:
-                        message = "restart: waiting for Game Over controls"
+                elif quit_button_visible(frame):
+                    # The full-screen read missed the button's label.
+                    bridge.click_client(.50, .69)
+                    quit_clicked = True
+                    message = "restart: clicked Quit on Game Over"
                 elif not escape_tried:
                     bridge.pause_game()
                     escape_tried = True
@@ -746,13 +756,7 @@ def main() -> None:
             heading = _label_key(read_game_over_heading(frame))
             over_state_cache = "gameover" in heading
             if not over_state_cache:
-                over_state_cache = is_game_over_text(read_screen_text(frame))
-            if not over_state_cache and not pause_menu_visible(frame):
-                # The Quit button is easier to read than the heading.
-                height, width = frame.shape[:2]
-                button = frame[round(.60 * height):round(.76 * height),
-                               round(.40 * width):round(.60 * width)]
-                over_state_cache = _label_key(read_screen_text(button)) == "quit"
+                over_state_cache = game_over_on_screen(frame, read_screen_text(frame))
             over_text_checked_at = now
         return over_state_cache
 
