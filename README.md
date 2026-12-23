@@ -22,6 +22,28 @@ bash run-local.sh --full-run --deep-learning
 
 The trainer saves its DQN checkpoint and policy data under `data/`. Those runtime files are ignored by Git. The bundled chest sprite template is optional; without it, the trainer still handles chest reward screens but does not track unopened chests by sprite.
 
+## Windows
+
+Install Python 3.12 and, for an NVIDIA card, a current NVIDIA driver. Then, from the project folder in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1 -WithDeepLearning
+```
+
+With an NVIDIA card this installs the CUDA build of PyTorch. Start a run in the game, then check detection and speed (click the game within five seconds; it sends no input):
+
+```powershell
+.\.venv\Scripts\python.exe -B .\check_setup.py
+```
+
+Train with:
+
+```powershell
+.\.venv\Scripts\python.exe -B -u .\train_agent.py --full-run --deep-learning
+```
+
+The dashboard and its learning check are Linux-only for now.
+
 ## LAN dashboard
 
 Start the dashboard from the project directory:
@@ -36,7 +58,7 @@ Open `http://<vm-address>:8765/` from a device on the same network. The dashboar
 
 ## Platform notes
 
-The Linux bridge uses `xdotool`, `wmctrl`, `mss`, and Tesseract. Windows support uses the separate Windows bridge and OCR script; install the Python packages listed in `requirements-linux.txt` plus PyTorch in that environment. The Linux setup script is the maintained setup path.
+The Linux bridge uses `xdotool`, `wmctrl`, `mss`, and Tesseract. Windows uses a separate bridge and the built-in Windows OCR; see [Windows](#windows).
 
 ## Project data and game assets
 

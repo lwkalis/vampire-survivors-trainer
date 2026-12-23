@@ -17,11 +17,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import windows_ocr
 from xp_reward import six_choice_grid_visible, weapon_selection_grid_visible
 
 
 ROOT = Path(__file__).parent
-OCR_SCRIPT = ROOT / "windows_ocr.ps1"
 STATS_PATH = ROOT / "data" / "upgrade_policy.json"
 HISTORY_PATH = ROOT / "data" / "upgrade_history.jsonl"
 
@@ -123,26 +123,14 @@ def read_cards(frame: np.ndarray) -> tuple[list[str | None], list[str]]:
                 found.append(None)
                 raw.append("")
                 continue
-            result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                 "-File", str(OCR_SCRIPT), "-ImagePath", str(path)],
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=20,
-            )
-            stdout = result.stdout or ""
-            start, end = stdout.find("{"), stdout.rfind("}")
-            if result.returncode or start < 0 or end < start:
+            parsed = windows_ocr.recognize(path)
+            if "error" in parsed:
                 found.append(None)
-                raw.append((result.stderr or stdout).strip()[-400:])
+                raw.append(str(parsed["error"])[-400:])
                 continue
-            try:
-                parsed = json.loads(stdout[start:end + 1])
-                lines = [str(item.get("text", "")) for item in parsed.get("lines", [])]
-                found.append(_match_grid_upgrade(lines) if tuna_grid else _match_name(lines))
-                raw.append(" | ".join(lines))
-            except (ValueError, TypeError):
-                found.append(None)
-                raw.append("OCR JSON parse failed")
+            lines = [str(item.get("text", "")) for item in _ocr_lines(parsed)]
+            found.append(_match_grid_upgrade(lines) if tuna_grid else _match_name(lines))
+            raw.append(" | ".join(lines))
     return found, raw
 
 def card_click_position(index: int, frame: np.ndarray) -> tuple[float, float]:
@@ -218,26 +206,22 @@ def read_screen_ocr(
         path = Path(folder) / "screen.png"
         if not cv2.imwrite(str(path), frame):
             return "", []
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-             "-File", str(OCR_SCRIPT), "-ImagePath", str(path)],
-            capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=20,
-        )
-        stdout = result.stdout or ""
-        start, end = stdout.find("{"), stdout.rfind("}")
-        if result.returncode or start < 0 or end < start:
+        parsed = windows_ocr.recognize(path)
+        if "error" in parsed:
             return "", []
-        try:
-            parsed = json.loads(stdout[start:end + 1])
-            lines = parsed.get("lines", [])
-            if isinstance(lines, dict):
-                lines = [lines]
-            elif not isinstance(lines, list):
-                lines = []
-            return str(parsed.get("text", "")), lines
-        except (ValueError, TypeError):
-            return "", []
+        text = str(parsed.get("text", ""))
+        if digits_only or whitelist is not None:
+            # Windows OCR has no character whitelist; drop the spaces it adds.
+            text = "".join(text.split())
+        return text, _ocr_lines(parsed)
+
+
+def _ocr_lines(parsed: dict) -> list[dict[str, object]]:
+    """Normalize PowerShell's line list, which collapses a single item."""
+    lines = parsed.get("lines", [])
+    if isinstance(lines, dict):
+        return [lines]
+    return lines if isinstance(lines, list) else []
 
 
 def read_kill_count(frame: np.ndarray) -> int | None:

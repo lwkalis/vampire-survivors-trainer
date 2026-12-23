@@ -19,6 +19,15 @@ import numpy as np
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
+# Without this, Windows display scaling (125%, 150%, ...) reports a shrunken
+# window, so captures are cropped and clicks land in the wrong place.
+try:
+    _user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    if not _user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+        _user32.SetProcessDPIAware()
+except AttributeError:
+    _user32.SetProcessDPIAware()
+
 _SRCCOPY = 0x00CC0020
 _BI_RGB = 0
 _DIB_RGB_COLORS = 0
