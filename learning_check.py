@@ -17,7 +17,7 @@ import stop_request
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
-CHECKPOINT = DATA / "visual_dqn_inlaid_library_2way.pt"
+CHECKPOINT = DATA / "visual_dqn_inlaid_library_8way.pt"
 CHECKS_DIR = DATA / "learning-checks"
 PHASES = {"baseline": 10, "training": 20, "followup": 10}
 
