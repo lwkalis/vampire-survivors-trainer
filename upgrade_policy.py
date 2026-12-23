@@ -34,7 +34,11 @@ BASE_VALUE = {
     "Bracelet": 6.8, "Unearthly Bolt": 7.6, "Ammo Appalate": 7.4,
     "Santa Water": 8.0, "Cross": 7.4, "Knife": 6.3, "Khukuri": 6.8,
     "Fleuret": 6.8, "Garneton": 6.8, "Magi-Stone": 6.5, "Pako Battiliar": 6.5,
-    "Penshin Fatcha": 7.0, "Arma Dio": 6.5,
+    "Penshin Fatcha": 7.0, "Arma Dio": 6.5, "Greatest Jubilee": 6.5,
+    "Town Sword": 6.8, "Super Missile": 6.8, "The Splashers": 6.8, "Flamberge": 6.8,
+    "Pressure Point": 6.8, "Triangle Kick": 6.8, "Twin Dragon": 6.8, "Spirit Rings": 6.8,
+    "Saber Machine Gun": 6.8, "Eagle Gun": 6.8, "Sanguine Star": 6.8, "Bullova": 6.8,
+    "Glaive": 6.8, "Emerald Rapture": 6.8, "Victory Sword": 7.2, "Flames of Misspell": 7.2,
     "Gaze of Gaea": 7.8, "Axe": 6.5, "Parma Aegis": 8.6,
     "Clock Lancet": 7.4, "Wings": 7.3, "Tiragisu": 9.2,
     "Hollow Heart": 7.2, "Spellbinder": 7.0, "Candelabrador": 7.0,
@@ -61,7 +65,8 @@ _STAT_NAMES = {"Curse", "Greed", "Move Speed", "Recovery", "Max Health", "Might"
 
 
 # Titles that Windows OCR garbles too much for a similarity match, by title key.
-_MISREADS = {"purrunarola": "Pummarola", "eqnkuri": "Khukuri", "yqukuri": "Khukuri"}
+_MISREADS = {"purrunarola": "Pummarola", "eqnkuri": "Khukuri", "yqukuri": "Khukuri",
+             "tiukuri": "Khukuri"}
 
 
 def _title_key(text: str) -> str:

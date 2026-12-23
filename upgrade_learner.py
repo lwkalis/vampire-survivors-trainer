@@ -42,13 +42,19 @@ EVOLUTIONS = {frozenset(pair) for pair in (
     ("Gaze of Gaea", "Parma Aegis"), ("Magi-Stone", "Karoma's Mana"),
     ("Khukuri", "Parma Aegis"), ("Peachone", "Ebony Wings"),
     ("Phiera Der Tuphello", "Eight The Sparrow"), ("Phiera Der Tuphello", "Tiragisu"),
-    ("Eight The Sparrow", "Tiragisu"),
+    ("Eight The Sparrow", "Tiragisu"), ("Flames of Misspell", "Torrona's Box"),
+    ("Victory Sword", "Torrona's Box"), ("The Splashers", "Spellbinder"),
+    ("Twin Dragon", "Karoma's Mana"), ("Eagle Gun", "Spinach"), ("Sanguine Star", "Stone Mask"),
+    ("Bullova", "Skull O'Maniac"), ("Emerald Rapture", "Crown"),
 )}
+# Weapons that evolve at their top level without any other item.
+EVOLVES_ALONE = {"Bracelet", "Fleuret", "Super Missile", "Flamberge", "Saber Machine Gun",
+                 "Town Sword", "Glaive"}
 
 
 # The player's own advice for the first passive item, where it differs from the
 # general ranking. Extra experience pays off most early. Results can outweigh it.
-FIRST_PASSIVE_VALUE = {"Crown": .7}
+FIRST_PASSIVE_VALUE = {"Crown": 1.0}
 
 
 def features(card: str | None, build: dict[str, int]) -> list[str]:
@@ -65,6 +71,17 @@ def features(card: str | None, build: dict[str, int]) -> list[str]:
         if kind == "passive" and owned == 0:
             found.append(f"first passive:{card}")
     partners = sorted(name for name in build if frozenset((card, name)) in EVOLUTIONS)
+    level = build.get(card, 0)
+    if card not in PASSIVES:
+        # Weapons evolve only once fully leveled, so spreading levels thin
+        # never gets there. Finishing one that can evolve matters most.
+        found.append(f"weapon level:{min(level, 7)}")
+        if level >= 3 and (partners or card in EVOLVES_ALONE):
+            found.append("finishing")
+    elif level:
+        partners = []  # Any level of the passive is enough for the evolution.
+    if not level and not partners and card not in EVOLVES_ALONE and owned >= 2:
+        found.append("filler")  # It takes one of the last of six slots.
     if partners:
         found.append("evolves")
         found.extend("evolves:" + "+".join(sorted((card, name))) for name in partners)
@@ -76,7 +93,10 @@ def starting_value(feature: str) -> float:
         return .15 * (BASE_VALUE.get(feature[5:], 6.5) - 7.0)
     if feature.startswith("first passive:"):
         return FIRST_PASSIVE_VALUE.get(feature[14:], 0.0)
-    return {"upgrade": .3, "evolves": .3, "unread": -.2}.get(feature, 0.0)
+    if feature.startswith("weapon level:"):
+        return .08 * int(feature[13:])
+    return {"finishing": .5, "filler": -.6, "upgrade": .3, "evolves": .5,
+            "unread": -.2}.get(feature, 0.0)
 
 
 def _is_time(value: object) -> bool:

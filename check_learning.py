@@ -11,6 +11,7 @@ from dqn_policy import DeathWatch, State, Transition, VisualDQN, player_view
 from screen_records import KEPT_RUNS, RunRecorder, prune
 from upgrade_learner import UpgradeLearner, features
 from upgrade_policy import _match_name
+import xp_reward
 from xp_reward import XPRewardTracker
 
 
@@ -111,6 +112,19 @@ def check_upgrade_names() -> None:
         assert _match_name(card.split(" | ")) == expected, (card, _match_name(card.split(" | ")))
 
 
+def check_weapon_selection() -> None:
+    """The grid is found with any number of items, but not on other screens."""
+    columns, rows = xp_reward._WEAPON_GRID_LAYOUTS[0]
+    cells = [(left, top, right, bottom) for top, bottom in rows for left, right in columns]
+    for count in (19, 14, 5):
+        frame = np.full((1440, 2560, 3), (190, 110, 100), np.uint8)
+        for index, (left, top, right, bottom) in enumerate(cells[:count + 1]):
+            frame[round(top * 1440):round(bottom * 1440), round(left * 2560):round(right * 2560)] = (
+                (20, 10, 210) if index == count else (170, 170, 170))
+        assert len(xp_reward.weapon_selection_cards(frame)) == count
+    assert not xp_reward.weapon_selection_cards(np.full((1440, 2560, 3), 170, np.uint8))
+
+
 def check_upgrade_learning() -> None:
     with tempfile.TemporaryDirectory() as folder:
         learner = UpgradeLearner(Path(folder), seed=1)
@@ -132,6 +146,17 @@ def check_upgrade_learning() -> None:
         # raised a level show up in the card text.
         assert "evolves:Garlic+Pummarola" in features("Pummarola", {"Garlic": 1})
         assert "evolves" not in features("Pummarola", {"Whip": 1})
+        # Build planning before any results: Crown leads the first passives, a
+        # weapon that can evolve gets finished, and late slots go to partners.
+        fresh = UpgradeLearner(Path(folder) / "none")
+        for build, cards, expected in (
+            ({"Garlic": 1}, ["Pummarola", "Crown", "Tiragisu"], "Crown"),
+            ({"Garlic": 6, "Pummarola": 1}, ["Laurel", "Garlic", "Duplicator"], "Garlic"),
+            ({"Garlic": 3, "Laurel": 2, "Magic Wand": 3, "Crown": 1},
+             ["Empty Tome", "Knife", "Duplicator"], "Empty Tome"),
+        ):
+            fresh.build = dict(build)
+            assert cards[fresh.choose(cards, explore=False)] == expected, (build, cards)
         learner.new_run()
         learner.choose(["Garlic", None], ["Garlic | level : 5 | Base", "?"], explore=False)
         assert learner.build["Garlic"] in (4, 5)
@@ -176,6 +201,7 @@ def main() -> None:
     check_death()
     check_exploration()
     check_upgrade_names()
+    check_weapon_selection()
     check_upgrade_learning()
     check_screen_records()
     print("learning checks passed")
