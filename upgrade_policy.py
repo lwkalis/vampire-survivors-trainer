@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 import windows_ocr
-from xp_reward import six_choice_grid_visible, weapon_selection_grid_visible
+from xp_reward import six_choice_grid_visible, weapon_selection_cards
 
 
 ROOT = Path(__file__).parent
@@ -117,15 +117,10 @@ def _match_grid_upgrade(lines: list[str]) -> str | None:
 def read_cards(frame: np.ndarray) -> tuple[list[str | None], list[str]]:
     """OCR the four-card list or the alternate two-column six-card grid."""
     h, w = frame.shape[:2]
-    weapon_grid = weapon_selection_grid_visible(frame)
+    weapon_grid = weapon_selection_cards(frame)
     tuna_grid = not weapon_grid and six_choice_grid_visible(frame)
     if weapon_grid:
-        boxes = [(left, top, right, bottom)
-                 for row, (top, bottom) in enumerate(
-                     ((.20, .305), (.305, .41), (.41, .515), (.515, .62), (.62, .73)))
-                 for column, (left, right) in enumerate(
-                     ((.045, .275), (.28, .505), (.51, .735), (.74, .965)))
-                 if not (row == 4 and column == 3)]
+        boxes = weapon_grid
     elif tuna_grid:
         boxes = [(left, top, right, bottom)
                  for top, bottom in ((.24, .445), (.445, .63), (.63, .825))
@@ -151,9 +146,10 @@ def read_cards(frame: np.ndarray) -> tuple[list[str | None], list[str]]:
 
 def card_click_position(index: int, frame: np.ndarray) -> tuple[float, float]:
     """Return normalized click coordinates for a card in its visible layout."""
-    if weapon_selection_grid_visible(frame):
-        row, column = divmod(index, 4)
-        return ((.16, .39, .62, .85)[column], (.25, .355, .46, .565, .67)[row])
+    weapon_grid = weapon_selection_cards(frame)
+    if weapon_grid:
+        left, top, right, bottom = weapon_grid[index]
+        return (left + right) / 2, (top + bottom) / 2
     if six_choice_grid_visible(frame):
         row, column = divmod(index, 2)
         return ((.27, .73)[column], (.35, .54, .735)[row])

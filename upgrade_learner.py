@@ -46,6 +46,11 @@ EVOLUTIONS = {frozenset(pair) for pair in (
 )}
 
 
+# The player's own advice for the first passive item, where it differs from the
+# general ranking. Extra experience pays off most early. Results can outweigh it.
+FIRST_PASSIVE_VALUE = {"Crown": .7}
+
+
 def features(card: str | None, build: dict[str, int]) -> list[str]:
     """Describe one possible pick as the parts whose values are learned."""
     if card is None:
@@ -57,6 +62,8 @@ def features(card: str | None, build: dict[str, int]) -> list[str]:
         kind = "passive" if card in PASSIVES else "weapon"
         owned = sum((name in PASSIVES) == (card in PASSIVES) for name in build)
         found.append(f"new {kind}:{min(owned, 5)}")
+        if kind == "passive" and owned == 0:
+            found.append(f"first passive:{card}")
     partners = sorted(name for name in build if frozenset((card, name)) in EVOLUTIONS)
     if partners:
         found.append("evolves")
@@ -67,6 +74,8 @@ def features(card: str | None, build: dict[str, int]) -> list[str]:
 def starting_value(feature: str) -> float:
     if feature.startswith("card:"):
         return .15 * (BASE_VALUE.get(feature[5:], 6.5) - 7.0)
+    if feature.startswith("first passive:"):
+        return FIRST_PASSIVE_VALUE.get(feature[14:], 0.0)
     return {"upgrade": .3, "evolves": .3, "unread": -.2}.get(feature, 0.0)
 
 

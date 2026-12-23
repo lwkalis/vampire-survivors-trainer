@@ -22,7 +22,6 @@ from scene_policy import MOVES, ScreenSpaceDodge, gameplay_hud_visible, pause_me
 from game_bridge import VampireSurvivorsBridge
 from xp_reward import (
     ChestPickupDetector, XPRewardTracker, health_bar_fill, level_up_visible,
-    weapon_selection_grid_visible, six_choice_grid_visible,
     treasure_overlay_candidate, xp_bar_fill,
 )
 from upgrade_policy import (
@@ -213,6 +212,18 @@ class FrozenClock:
         self._next_read = now + 4.0
         previous, self._clock = self._clock, read_game_timer_seconds(frame)
         return self._clock is not None and self._clock == previous
+
+
+def leave_unknown_menu(bridge: VampireSurvivorsBridge, frame) -> bool:
+    """Click a way out of a menu that no other check recognized."""
+    ocr = read_screen_ocr(frame)
+    if game_over_on_screen(frame, ocr[0]):
+        return False
+    for label in ("Skip", "Done", "Continue", "Confirm", "Close", "Back"):
+        if click_ocr_label(bridge, frame, label, ocr=ocr):
+            print(f"unknown-menu: clicked {label}; screen text: {ocr[0][:200]!r}", flush=True)
+            return True
+    return False
 
 
 def startup_screen_phase(screen: str) -> str:
@@ -729,6 +740,8 @@ def main() -> None:
     kill_counter = KillCounter()
     gold_counter = GoldCounter()
     frozen_clock = FrozenClock()
+    waiting_since: float | None = None
+    unknown_menu_exits = 0  # Since the character was last seen alive.
     chest_detector = ChestPickupDetector(player_x=args.player_x, player_y=args.player_y)
     treasure_prompt_seen = False
     treasure_click_at = float("-inf")
@@ -951,11 +964,27 @@ def main() -> None:
             )
             if active and args.full_run:
                 if frozen_clock.check(frame, now, health_seen=observed_health is not None):
+                    # A menu that is not recognized also stops the clock. Leave
+                    # it instead of counting the run as a death.
+                    if unknown_menu_exits < 3 and leave_unknown_menu(bridge, frame):
+                        unknown_menu_exits += 1
+                        frozen_clock.reset()
+                        action = None
+                        dqn_state = pending_dqn = None
+                        carried_reward = 0.0
+                        if dqn is not None:
+                            death_watch.clear()
+                        tracker.reset()
+                        time.sleep(MENU_POST_CLICK_DELAY)
+                        previous_time = time.monotonic()
+                        continue
                     print("game-over: the game clock stopped without a readable Game Over screen",
                           flush=True)
                     active, game_over = False, True
             else:
                 frozen_clock.reset()
+            if observed_health is not None:
+                unknown_menu_exits = 0
             if args.control and not active:
                 bridge.release_all()
             if active or level_up or game_over:
@@ -977,7 +1006,13 @@ def main() -> None:
                 diagnostic_text = unknown_ocr_text
                 if "interestedinthis" in _label_key(unknown_ocr_text):
                     phase = "unlock-menu"
+                elif waiting_since is None:
+                    waiting_since = now
+                elif args.control and args.full_run and now - waiting_since >= 8.0:
+                    leave_unknown_menu(bridge, frame)
+                    waiting_since = now
             else:
+                waiting_since = None
                 unknown_ocr_checked_at = 0.0
                 unknown_ocr_text = ""
             screen_reporter.publish(frame, phase, screen_text=diagnostic_text)
