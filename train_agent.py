@@ -586,7 +586,7 @@ def main() -> None:
     parser.add_argument("--evaluate", action="store_true",
                         help="run a saved DQN with greedy movement and frozen learning")
     parser.add_argument("--checkpoint", type=Path,
-                        default=DATA_PATH.parent / "visual_dqn_inlaid_library_8way.pt",
+                        default=DATA_PATH.parent / "visual_dqn_inlaid_library_2way.pt",
                         help="DQN checkpoint to load and save")
     parser.add_argument("--policy-dir", type=Path,
                         help="directory containing movement and upgrade policy data")

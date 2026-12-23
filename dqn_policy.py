@@ -1,4 +1,4 @@
-"""Visual Deep Q-Network policy for the eight movement actions.
+"""Visual Deep Q-Network policy for left and right movement.
 
 The policy learns from live screen frames and the existing shaped XP/survival
 reward. PyTorch is an optional dependency so the heuristic controller remains
@@ -28,10 +28,10 @@ except ImportError as exc:  # pragma: no cover - depends on optional install
 
 FRAME_SIZE = (84, 84)
 STACK_SIZE = 4
-ACTION_COUNT = 8
-# Keep the DQN's output index aligned with scene_policy.MOVES:
-# up, down, left, right, then the four diagonals.
-DQN_MOVE_INDICES = tuple(range(ACTION_COUNT))
+ACTION_COUNT = 2
+# Inlaid Library is a horizontal corridor, so the DQN only chooses between
+# the "left" and "right" entries of scene_policy.MOVES.
+DQN_MOVE_INDICES = (2, 3)
 
 
 def frame_to_gray(frame_bgr: np.ndarray) -> np.ndarray:

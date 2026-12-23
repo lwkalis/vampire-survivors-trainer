@@ -17,7 +17,7 @@ def main() -> None:
         state = first.reset(frames[0])
         for index, frame in enumerate(frames[1:]):
             following = first.advance(frame)
-            first.observe(state, index, index / 2, following, index == 2)
+            first.observe(state, index % 2, index / 2, following, index == 2)
             state = following
         first.save(replay=True)
 

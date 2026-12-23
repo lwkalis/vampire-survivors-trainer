@@ -17,7 +17,7 @@ suspend it during a long training session.
 Use the VM software's shared-folder feature or another file-transfer method to
 copy this project into the guest. Include the Python source files, `data/`, and
 the calibration images in `data/`. The DQN checkpoint is
-`data/visual_dqn_inlaid_library_8way.pt`; keeping the rest of `data/` also
+`data/visual_dqn_inlaid_library_2way.pt`; keeping the rest of `data/` also
 preserves upgrade preferences and visual templates. `run-evidence/` is optional
 and can be left behind to reduce transfer size.
 
