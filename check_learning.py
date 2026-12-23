@@ -1,39 +1,118 @@
-"""Check how the learner stores experience. Needs PyTorch, but no game."""
+"""Check how the learner stores experience and explores. Needs PyTorch, but no game."""
 
 from pathlib import Path
 import tempfile
 
 import numpy as np
+import torch
 
-from dqn_policy import VisualDQN
+from dqn_policy import DeathWatch, State, Transition, VisualDQN, player_view
+from upgrade_policy import _match_name
 from xp_reward import XPRewardTracker
 
 
-def main() -> None:
-    frames = [np.full((90, 160, 3), shade, np.uint8) for shade in (10, 60, 110, 160)]
+def same_state(first: State, second: State) -> bool:
+    return (np.float32(first.health) == np.float32(second.health)
+            and all(np.array_equal(a, b) for a, b in zip(first.frames, second.frames)))
+
+
+def moves(count: int) -> list[Transition]:
+    state = State((np.zeros((3, 128, 128), np.uint8),) * 4, 1.0)
+    return [Transition(state, 0, float(index), state, False) for index in range(count)]
+
+
+def check_replay_and_target() -> None:
+    views = [player_view(np.full((90, 160, 3), shade, np.uint8)) for shade in (10, 60, 110, 160)]
     with tempfile.TemporaryDirectory() as folder:
         checkpoint = Path(folder) / "check.pt"
-        first = VisualDQN(checkpoint, warmup=4, batch_size=2)
-        state = first.reset(frames[0])
-        for index, frame in enumerate(frames[1:]):
-            following = first.advance(frame)
-            first.observe(state, index, index / 2, following, index == 2)
+        first = VisualDQN(checkpoint, warmup=3, batch_size=2, target_every=2, load_replay=True)
+        state = first.reset(views[0], 0.9)
+        for index, view in enumerate(views[1:]):
+            following = first.advance(view, None if index == 0 else 0.5)
+            first.remember(Transition(state, index, index / 2, following, index == 2))
             state = following
+        assert first.replay[0].next_state.health == 0.9  # Unreadable keeps the last value.
+
+        def synced() -> bool:
+            online, target = first.online.state_dict(), first.target.state_dict()
+            return all(bool((online[name] == target[name]).all()) for name in online)
+
+        assert first.learn() is not None and not synced()
+        assert first.learn() is not None and synced()
         first.save(replay=True)
 
-        second = VisualDQN(checkpoint, warmup=4, batch_size=2)
+        second = VisualDQN(checkpoint, warmup=3, batch_size=2)
+        assert second.updates == 2
         second.save(replay=True)  # Must not erase memory that was never loaded.
-        second._load_replay()
-        assert len(second.replay) == 3, len(second.replay)
-        for before, after in zip(first.replay, second.replay):
-            assert np.array_equal(before.state, after.state)
-            assert np.array_equal(before.next_state, after.next_state)
+        third = VisualDQN(checkpoint, load_replay=True)
+        assert len(third.replay) == 3, len(third.replay)
+        for before, after in zip(first.replay, third.replay):
+            assert same_state(before.state, after.state)
+            assert same_state(before.next_state, after.next_state)
             assert (before.action, before.reward, before.done) == (
                 after.action, after.reward, after.done)
+
+
+def check_death() -> None:
+    # Moves 0.3 s apart. The health bar disappears after the fourth.
+    watch, learned = DeathWatch(), []
+    for index, move in enumerate(moves(14)):
+        learned += watch.add(move, index * 0.3, health_seen=index < 4)
+    fatal = watch.died(10.0)
+    assert [move.reward for move in learned] == [0, 1, 2, 3]
+    assert fatal is not None and fatal.done and fatal.reward == 4 - 10
+    assert watch.died(10.0) is None  # Later moves were made while dead.
+
+    # A bar that comes back, or a menu, means the character lived.
+    watch, learned = DeathWatch(), []
+    for index, move in enumerate(moves(6)):
+        learned += watch.add(move, index * 0.3, health_seen=index in (0, 3))
+    learned += watch.alive()
+    assert [move.reward for move in learned] == [0, 1, 2, 3, 4, 5]
 
     tracker = XPRewardTracker()
     tracker.update(0.2, 0.0)
     assert tracker.update(0.2, 0.0, alive=False).total <= -10.0
+
+
+def check_exploration() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        dqn = VisualDQN(Path(folder) / "check.pt", device="cpu", seed=1, guided_share=0.0,
+                        epsilon_start=0.5, epsilon_end=0.5)
+        state = dqn.reset(player_view(np.zeros((90, 160, 3), np.uint8)))
+        dqn.online = lambda *_: torch.zeros(1, 8)  # Its choice is not under test.
+        exploring = 0
+        for _ in range(4000):
+            before = dqn._explore_left
+            dqn.act(state)
+            exploring += bool(before or dqn._explore_left)
+        assert 0.45 < exploring / 4000 < 0.55, exploring / 4000
+
+        dqn.epsilon_start = dqn.epsilon_end = 1.0
+        dqn.guided_share = 1.0
+        dqn.reset(state.frames[-1])
+        assert {dqn.act(state, guide=lambda: 6) for _ in range(50)} == {6}
+
+
+def check_upgrade_names() -> None:
+    for expected, card in (
+        ("Tiragisu", "Tiraj is\u00fc | New! | Revives once with 50% Health."),
+        ("Pummarola", "Purru\u2022narola | Character recovers | 0.2 | HP | New! | evo: o,"),
+        ("Santa Water", "Santa Water | Generates damaging zones. | New!"),
+        ("Axe", "Axe | High damage, | high | Area | New! | scaling."),
+        ("Ebony Wings", "Ebony | Bornbards in a | Wings | circling | New! | zone."),
+        ("Gatti Amari", "Gatti Arnari | New! | Sunmons capricious projectiles. Might"),
+        ("Garlic", "level : 2 | Base | Base | Garlic | Area up by 40%. | Damage up by 2."),
+        (None, "Increase your Luck | for a chance to get 4 | choices."),
+    ):
+        assert _match_name(card.split(" | ")) == expected, (card, _match_name(card.split(" | ")))
+
+
+def main() -> None:
+    check_replay_and_target()
+    check_death()
+    check_exploration()
+    check_upgrade_names()
     print("learning checks passed")
 
 

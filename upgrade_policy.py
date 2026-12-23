@@ -12,6 +12,7 @@ import random
 import re
 import subprocess
 import tempfile
+import unicodedata
 from pathlib import Path
 
 import cv2
@@ -37,8 +38,11 @@ BASE_VALUE = {
     "Peachone": 7.0, "Ebony Wings": 7.0, "Phiera Der Tuphello": 7.2,
     "Eight The Sparrow": 7.2, "Vento Sacro": 7.3, "Glass Fandango": 7.3,
     "Bracelet": 6.8, "Unearthly Bolt": 7.6, "Ammo Appalate": 7.4,
+    "Santa Water": 8.0, "Cross": 7.4, "Knife": 6.3, "Khukuri": 6.8,
+    "Fleuret": 6.8, "Garneton": 6.8, "Magi-Stone": 6.5, "Pako Battiliar": 6.5,
+    "Penshin Fatcha": 7.0, "Arma Dio": 6.5,
     "Gaze of Gaea": 7.8, "Axe": 6.5, "Parma Aegis": 8.6,
-    "Clock Lancet": 7.4, "Wings": 7.3, "Tiragisu": 7.2,
+    "Clock Lancet": 7.4, "Wings": 7.3, "Tiragisu": 9.2,
     "Hollow Heart": 7.2, "Spellbinder": 7.0, "Candelabrador": 7.0,
     "Bracer": 6.9, "Growth": 6.9, "Awake": 8.2, "Sarabande of Healing": 8.0,
     "Clover": 6.3, "Stone Mask": 5.8, "Silver Ring": 6.2,
@@ -57,30 +61,53 @@ _CARD_ROWS = ((.245, .39), (.39, .535), (.535, .68), (.68, .825))
 _CARD_Y = (.317, .462, .608, .753)
 
 
+# Stats, not card titles. Only the themed six-card grid offers them by name.
+_STAT_NAMES = {"Curse", "Greed", "Move Speed", "Recovery", "Max Health", "Might", "Area",
+               "Amount", "Cooldown", "Duration", "Magnet", "Reroll", "Skip", "Banish"}
+
+
+# Titles that Windows OCR garbles too much for a similarity match, by title key.
+_MISREADS = {"purrunarola": "Pummarola", "eqnkuri": "Khukuri", "yqukuri": "Khukuri"}
+
+
+def _title_key(text: str) -> str:
+    """Reduce text to letters, joining ones that OCR confuses ("rn" for "m")."""
+    plain = unicodedata.normalize("NFKD", text.lower())
+    return re.sub(r"[^a-z]+", "", plain).replace("rn", "m").replace("nn", "m")
+
+
+def _similarity(text: str, key: str) -> float:
+    return difflib.SequenceMatcher(None, text, key, autojunk=False).ratio()
+
+
 def _match_name(lines: list[str]) -> str | None:
-    # First search exact known titles. OCR lines on one card are isolated from
-    # the side panel, avoiding false matches on the player's current stats.
-    # A title line wins over names mentioned in a description ("high Area").
-    for line in lines:
-        title = re.sub(r"[^a-z0-9']+", " ", line.lower()).strip()
-        for name in BASE_VALUE:
-            if title == re.sub(r"[^a-z0-9']+", " ", name.lower()).strip():
-                return _ALIASES.get(name, name)
-    text = re.sub(r"[^a-z0-9']+", " ", " ".join(lines).lower()).strip()
-    for name in sorted(BASE_VALUE, key=len, reverse=True):
-        key = re.sub(r"[^a-z0-9']+", " ", name.lower()).strip()
-        if text == key or f" {key} " in f" {text} ":
-            return _ALIASES.get(name, name)
-    # Handle small OCR substitutions such as "Duplicat0r" without accepting
-    # arbitrary description words as upgrade titles.
-    for line in lines:
-        cleaned = re.sub(r"[^a-z0-9']+", " ", line.lower()).strip()
-        for word in cleaned.split():
-            best = difflib.get_close_matches(word, [n.lower() for n in BASE_VALUE], n=1, cutoff=.82)
-            if best and len(word) >= 5:
-                original = next(name for name in BASE_VALUE if name.lower() == best[0])
-                return _ALIASES.get(original, original)
-    return None
+    """Find the card's title among its OCR lines.
+
+    A title is a whole line, sometimes with the "New!" badge on its end, or
+    is split with one word per line. Names inside a description do not count.
+    """
+    titles = [_title_key(re.sub(r"\bnew\b.*", "", line, flags=re.IGNORECASE)) for line in lines]
+    for title in titles:
+        if title in _MISREADS:
+            return _MISREADS[title]
+    best_name, best_rank = None, (0.0, 0)
+    for name in BASE_VALUE:
+        if name in _STAT_NAMES:
+            continue
+        key = _title_key(name)
+        score = max((_similarity(title, key) for title in titles), default=0.0)
+        words = [_title_key(word) for word in name.split()]
+        if len(words) == 2:
+            # "Lightning" and "Ring" may be separate lines, in either order.
+            score = max(score, min(max((_similarity(title, word) for title in titles), default=0.0)
+                                   for word in words))
+        # Short names need a closer match. Between equal matches the longer
+        # name wins, so "Ebony" and "Wings" is not read as "Wings".
+        if score >= (.90 if len(key) <= 5 else .76):
+            rank = (round(score, 1), len(key))
+            if rank > best_rank:
+                best_name, best_rank = name, rank
+    return _ALIASES.get(best_name, best_name) if best_name else None
 
 
 def _match_grid_upgrade(lines: list[str]) -> str | None:

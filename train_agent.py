@@ -16,6 +16,7 @@ import uuid
 import cv2
 
 import stop_request
+from learning_check import CHECKPOINT
 from scene_policy import MOVES, ScreenSpaceDodge, gameplay_hud_visible, pause_menu_visible
 from game_bridge import VampireSurvivorsBridge
 from xp_reward import (
@@ -586,7 +587,7 @@ def main() -> None:
     parser.add_argument("--evaluate", action="store_true",
                         help="run a saved DQN with greedy movement and frozen learning")
     parser.add_argument("--checkpoint", type=Path,
-                        default=DATA_PATH.parent / "visual_dqn_inlaid_library_8way.pt",
+                        default=CHECKPOINT,
                         help="DQN checkpoint to load and save")
     parser.add_argument("--policy-dir", type=Path,
                         help="directory containing movement and upgrade policy data")
@@ -641,11 +642,13 @@ def main() -> None:
     pending_dqn: tuple[object, int] | None = None
     carried_reward = 0.0  # Earned on menus while a move waits for its next frame.
     if args.deep_learning:
-        from dqn_policy import DQN_MOVE_INDICES, VisualDQN
-        dqn = VisualDQN(args.checkpoint)
+        from dqn_policy import DQN_MOVE_INDICES, DeathWatch, Transition, VisualDQN, player_view
+        # Load replay memory now, so play never waits for it.
+        dqn = VisualDQN(args.checkpoint, load_replay=learning_enabled)
+        death_watch = DeathWatch()
         epsilon = 0.0 if args.evaluate else dqn.epsilon
         print(f"deep-learning: visual DQN on {dqn.device}; epsilon={epsilon:.3f}; "
-              f"steps={dqn.steps}; updates={dqn.updates}", flush=True)
+              f"steps={dqn.steps}; updates={dqn.updates}; remembered={len(dqn.replay)}", flush=True)
     upgrades = UpgradeLearner(args.policy_dir)
     run_id = uuid.uuid4().hex[:12]
     completed_runs = 0
@@ -844,6 +847,8 @@ def main() -> None:
                 if focus_lost_since is None:
                     dqn_state = pending_dqn = None
                     carried_reward = 0.0
+                    if dqn is not None:
+                        death_watch.clear()
                     tracker.reset()
                     focus_lost_since = time.monotonic()
                     print("focus-lost: movement released; checking whether play needs pausing", flush=True)
@@ -953,22 +958,40 @@ def main() -> None:
                     # pause the run, so their reward is added to the move that
                     # led there and it completes when play resumes.
                     if active:
-                        dqn_state = (dqn.reset(frame) if dqn_state is None
-                                     else dqn.advance(frame))
-                    elif game_over and pending_dqn is not None:
-                        dqn_state = dqn.advance(frame)
-                    if pending_dqn is not None:
-                        if active or game_over:
-                            old_state, old_action = pending_dqn
-                            loss = dqn.observe(old_state, old_action, carried_reward + total,
-                                               dqn_state, game_over)
-                            if loss is not None:
-                                print(f"dqn-update:steps={dqn.steps},updates={dqn.updates},"
-                                      f"loss={loss:.4f},epsilon={dqn.epsilon:.3f}", flush=True)
-                            pending_dqn = None
-                            carried_reward = 0.0
-                        else:
+                        view = player_view(frame, args.player_x, args.player_y)
+                        dqn_state = (dqn.reset(view, observed_health) if dqn_state is None
+                                     else dqn.advance(view, observed_health))
+                    ready = []  # Finished moves that are safe to learn from.
+                    if game_over:
+                        ready = [death_watch.died(tracker.weights.death)]
+                        if ready[0] is None and pending_dqn is not None:
+                            # The health bar never went missing, so the move in
+                            # progress is the best guess. Its reward already
+                            # includes the death penalty.
+                            ready = [Transition(*pending_dqn, carried_reward + total,
+                                                dqn_state, True)]
+                        pending_dqn = None
+                        carried_reward = 0.0
+                    elif not active:
+                        # Menus only open while the character is alive.
+                        ready = death_watch.alive()
+                        if pending_dqn is not None:
                             carried_reward += total
+                    elif pending_dqn is not None:
+                        ready = death_watch.add(
+                            Transition(*pending_dqn, carried_reward + total, dqn_state, False),
+                            now, health_seen=observed_health is not None,
+                        )
+                        pending_dqn = None
+                        carried_reward = 0.0
+                    if learning_enabled:
+                        for transition in ready:
+                            if transition is not None:
+                                dqn.remember(transition)
+                        loss = dqn.learn() if active or game_over else None
+                        if loss is not None and dqn.updates % 10 == 0:
+                            print(f"dqn-update:steps={dqn.steps},updates={dqn.updates},"
+                                  f"loss={loss:.4f},epsilon={dqn.epsilon:.3f}", flush=True)
                 if active or state != last_state:
                     write_progress_report(
                         args.report_path, "progress", run_id=run_id,
@@ -1087,6 +1110,8 @@ def main() -> None:
                     dqn_state = None
                     pending_dqn = None
                     carried_reward = 0.0
+                    if dqn is not None:
+                        death_watch.clear()
                     action = None
                     last_state = None
                     next_evidence = 0.0
@@ -1124,7 +1149,10 @@ def main() -> None:
 
             if active:
                 if dqn is not None and dqn_state is not None:
-                    dqn_action = dqn.act(dqn_state, explore=learning_enabled)
+                    dqn_action = dqn.act(
+                        dqn_state, explore=learning_enabled,
+                        guide=lambda: policy.observe(frame).choice,
+                    )
                     choice = DQN_MOVE_INDICES[dqn_action]
                     action = (choice, 0.0)
                 else:
@@ -1144,6 +1172,8 @@ def main() -> None:
                         action = None
                         dqn_state = pending_dqn = None
                         carried_reward = 0.0
+                        if dqn is not None:
+                            death_watch.clear()
                         tracker.reset()
                         previous_time = time.monotonic()
                         print(

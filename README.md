@@ -22,6 +22,10 @@ bash run-local.sh --full-run --deep-learning
 
 The trainer saves its DQN checkpoint and policy data under `data/`. Those runtime files are ignored by Git. The bundled chest sprite template is optional; without it, the trainer still handles chest reward screens but does not track unopened chests by sprite.
 
+The DQN sees a color view of the area around the character, plus its health. While it explores, it holds each random direction for one to two seconds or follows the built-in dodge rules. A model saved by an older version has a different shape and is not loaded; training starts a new file and leaves the old one in `data/`.
+
+To check the learning code without the game, run `python check_learning.py` from the project environment.
+
 ## Windows
 
 Install Python 3.12 and, for an NVIDIA card, a current NVIDIA driver. Then, from the project folder in PowerShell:
