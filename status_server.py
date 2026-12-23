@@ -236,7 +236,9 @@ def start_trainer(report: Path, *, check: bool = False) -> tuple[bool, str]:
                 report.parent.mkdir(parents=True, exist_ok=True)
                 launcher = ([str(VENV_PYTHON), "-B", "-u", str(ROOT / "train_agent.py")]
                             if WINDOWS else ["bash", str(ROOT / "run-local.sh")])
-                command = [*launcher, "--full-run", "--deep-learning", "--report-path", str(report)]
+                # --attach also accepts a run that is already being played.
+                command = [*launcher, "--full-run", "--attach", "--deep-learning",
+                           "--report-path", str(report)]
             stop_request.clear()
             LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
             with LOG_FILE.open("ab") as output:
