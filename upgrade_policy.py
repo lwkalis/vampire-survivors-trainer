@@ -37,7 +37,7 @@ BASE_VALUE = {
     "Peachone": 7.0, "Ebony Wings": 7.0, "Phiera Der Tuphello": 7.2,
     "Eight The Sparrow": 7.2, "Vento Sacro": 7.3, "Glass Fandango": 7.3,
     "Bracelet": 6.8, "Unearthly Bolt": 7.6, "Ammo Appalate": 7.4,
-    "Gaze of Gaea": 7.8, "Parma Aegis": 8.6,
+    "Gaze of Gaea": 7.8, "Axe": 6.5, "Parma Aegis": 8.6,
     "Clock Lancet": 7.4, "Wings": 7.3, "Tiragisu": 7.2,
     "Hollow Heart": 7.2, "Spellbinder": 7.0, "Candelabrador": 7.0,
     "Bracer": 6.9, "Growth": 6.9, "Awake": 8.2, "Sarabande of Healing": 8.0,
@@ -131,6 +131,12 @@ def read_cards(frame: np.ndarray) -> tuple[list[str | None], list[str]]:
             lines = [str(item.get("text", "")) for item in _ocr_lines(parsed)]
             found.append(_match_grid_upgrade(lines) if tuna_grid else _match_name(lines))
             raw.append(" | ".join(lines))
+    if (not (weapon_grid or tuna_grid) and found[-1] is None
+            and not re.search(r"\b(new|level)\b", raw[-1], re.IGNORECASE)):
+        # With three cards the fourth row holds only the "Increase your Luck"
+        # hint. Offering it as a choice leaves the menu open forever.
+        found.pop()
+        raw.pop()
     return found, raw
 
 def card_click_position(index: int, frame: np.ndarray) -> tuple[float, float]:
