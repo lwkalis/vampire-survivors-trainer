@@ -245,8 +245,8 @@ def treasure_overlay_candidate(frame_bgr: np.ndarray) -> bool:
 
 @dataclass(frozen=True)
 class RewardWeights:
-    xp_fill: float = 1.0
-    kill: float = 0.02
+    xp_fill: float = 3.0
+    kill: float = 0.05
     level_up: float = 1.0
     chest: float = 1.0
     lamp_break: float = 1.0
