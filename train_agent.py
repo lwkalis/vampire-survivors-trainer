@@ -161,8 +161,10 @@ def is_game_over_text(text: str) -> bool:
     key = _label_key(text)
     if "gameover" in key or ("over" in key and "quit" in key):
         return True
-    return any(difflib.SequenceMatcher(None, _label_key(line), "gameover").ratio() >= .75
-               for line in text.splitlines())
+    # Windows returns the whole screen as one line, so look for a stretch of
+    # text that is close enough, not a matching line.
+    return any(difflib.SequenceMatcher(None, key[start:start + 8], "gameover").ratio() >= .8
+               for start in range(len(key) - 7))
 
 
 class FrozenClock:
