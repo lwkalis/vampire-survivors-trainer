@@ -5,11 +5,9 @@ from __future__ import annotations
 import difflib
 import csv
 import io
-import json
 import os
 import re
 import subprocess
-import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -136,30 +134,13 @@ def read_cards(frame: np.ndarray) -> tuple[list[str | None], list[str]]:
         boxes = [(.34, top, .67, bottom) for top, bottom in _CARD_ROWS]
     found: list[str | None] = []
     raw: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="vs-cards-") as folder:
-        for index, (left, top, right, bottom) in enumerate(boxes):
-            crop = frame[round(top * h):round(bottom * h),
-                         round(left * w):round(right * w)]
-            if os.name != "nt":
-                text, lines = read_screen_ocr(crop)
-                line_text = [str(item.get("text", "")) for item in lines]
-                card_lines = line_text or text.splitlines()
-                found.append(_match_grid_upgrade(card_lines) if tuna_grid else _match_name(card_lines))
-                raw.append(" | ".join(line_text) if line_text else text)
-                continue
-            path = Path(folder) / f"card-{index}.png"
-            if crop.size == 0 or not cv2.imwrite(str(path), crop):
-                found.append(None)
-                raw.append("")
-                continue
-            parsed = windows_ocr.recognize(path)
-            if "error" in parsed:
-                found.append(None)
-                raw.append(str(parsed["error"])[-400:])
-                continue
-            lines = [str(item.get("text", "")) for item in _ocr_lines(parsed)]
-            found.append(_match_grid_upgrade(lines) if tuna_grid else _match_name(lines))
-            raw.append(" | ".join(lines))
+    for left, top, right, bottom in boxes:
+        crop = frame[round(top * h):round(bottom * h),
+                     round(left * w):round(right * w)]
+        text, lines = read_screen_ocr(crop)
+        card_lines = [str(item.get("text", "")) for item in lines] or text.splitlines()
+        found.append(_match_grid_upgrade(card_lines) if tuna_grid else _match_name(card_lines))
+        raw.append(" | ".join(card_lines))
     if (not (weapon_grid or tuna_grid) and found[-1] is None
             and not re.search(r"\b(new|level)\b", raw[-1], re.IGNORECASE)):
         # With three cards the fourth row holds only the "Increase your Luck"
@@ -237,18 +218,14 @@ def read_screen_ocr(
                           "height": bottom - top})
         return "\n".join(str(line["text"]) for line in lines), lines
 
-    with tempfile.TemporaryDirectory(prefix="vs-screen-") as folder:
-        path = Path(folder) / "screen.png"
-        if not cv2.imwrite(str(path), frame):
-            return "", []
-        parsed = windows_ocr.recognize(path)
-        if "error" in parsed:
-            return "", []
-        text = str(parsed.get("text", ""))
-        if digits_only or whitelist is not None:
-            # Windows OCR has no character whitelist; drop the spaces it adds.
-            text = "".join(text.split())
-        return text, _ocr_lines(parsed)
+    parsed = windows_ocr.recognize(frame)
+    if "error" in parsed:
+        return "", []
+    text = str(parsed.get("text", ""))
+    if digits_only or whitelist is not None:
+        # Windows OCR has no character whitelist; drop the spaces it adds.
+        text = "".join(text.split())
+    return text, _ocr_lines(parsed)
 
 
 def _ocr_lines(parsed: dict) -> list[dict[str, object]]:

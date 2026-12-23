@@ -1,12 +1,14 @@
 """Check how the learner stores experience and explores. Needs PyTorch, but no game."""
 
 from pathlib import Path
+import os
 import tempfile
 
 import numpy as np
 import torch
 
 from dqn_policy import DeathWatch, State, Transition, VisualDQN, player_view
+from screen_records import KEPT_RUNS, RunRecorder, prune
 from upgrade_learner import UpgradeLearner, features
 from upgrade_policy import _match_name
 from xp_reward import XPRewardTracker
@@ -142,12 +144,40 @@ def check_upgrade_learning() -> None:
         assert len(UpgradeLearner(Path(folder)).runs) == 2
 
 
+def check_screen_records() -> None:
+    frame = np.zeros((90, 160, 3), np.uint8)
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        recorder = RunRecorder()
+        for tenth in range(1000):
+            recorder.add(frame, tenth / 10, "play")
+        assert not list(root.iterdir())  # Nothing is written during play.
+        recorder.add(frame, 100.0, "game-over")
+        recorder.save(root / "session" / "run-0")
+        names = sorted(path.name for path in (root / "session" / "run-0").iterdir())
+        assert names[0] >= "070.00" and names[-1] == "100.00-game-over.jpg" and len(names) <= 17
+
+        for number in range(1, KEPT_RUNS + 3):  # Old style: a whole run, oldest first.
+            run = root / "session" / f"run-{number}"
+            run.mkdir()
+            for elapsed in ("001.00", "199.00"):
+                (run / f"{elapsed}-play.jpg").write_bytes(b"x")
+                os.utime(run / f"{elapsed}-play.jpg", (number, number))
+        (root / "session" / "run-1" / "my-photo.jpg").write_bytes(b"x")
+        prune(root)
+        left = {path.name for path in (root / "session").iterdir()}
+        assert "run-0" in left and "run-2" not in left and len(left) == KEPT_RUNS + 1
+        assert (root / "session" / "run-1" / "my-photo.jpg").exists()  # Not the trainer's file.
+        assert [p.name for p in (root / "session" / "run-9").iterdir()] == ["199.00-play.jpg"]
+
+
 def main() -> None:
     check_replay_and_target()
     check_death()
     check_exploration()
     check_upgrade_names()
     check_upgrade_learning()
+    check_screen_records()
     print("learning checks passed")
 
 

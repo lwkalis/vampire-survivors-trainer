@@ -15,6 +15,7 @@ import uuid
 
 import cv2
 
+import screen_records
 import stop_request
 from learning_check import CHECKPOINT
 from scene_policy import MOVES, ScreenSpaceDodge, gameplay_hud_visible, pause_menu_visible
@@ -39,6 +40,8 @@ MENU_POST_CLICK_DELAY = .30
 POE_CARD = (.645, .455)
 SCREEN_HEARTBEAT_INTERVAL = 2.0
 SCREEN_PREVIEW_INTERVAL = 3.0
+UNWATCHED_PREVIEW_INTERVAL = 60.0  # With no dashboard open.
+CHECKPOINT_INTERVAL = 1800.0  # Each save writes about 75 MB. Stopping always saves.
 UNKNOWN_SCREEN_OCR_INTERVAL = 5.0
 
 
@@ -61,6 +64,8 @@ def write_current_screen(path: Path | None, frame) -> str | None:
     preview = path.with_name("current-screen.jpg")
     temporary = path.with_name("current-screen.tmp.jpg")
     try:
+        height, width = frame.shape[:2]
+        frame = cv2.resize(frame, (960, round(960 * height / width)), interpolation=cv2.INTER_AREA)
         if not cv2.imwrite(str(temporary), frame, [cv2.IMWRITE_JPEG_QUALITY, 75]):
             return None
         temporary.replace(preview)
@@ -78,7 +83,7 @@ class ScreenStatusReporter:
         self.phase_started = 0.0
         self.phase_since: str | None = None
         self.last_heartbeat = 0.0
-        self.last_preview = 0.0
+        self.last_preview = float("-inf")
         self.preview_updated_at: str | None = None
         self.screen_text = ""
 
@@ -96,7 +101,9 @@ class ScreenStatusReporter:
             cleaned = " ".join(screen_text.split())
             if cleaned:
                 self.screen_text = cleaned[:800]
-        if frame is not None and (changed or now - self.last_preview >= SCREEN_PREVIEW_INTERVAL):
+        watched = stop_request.is_watching()
+        interval = SCREEN_PREVIEW_INTERVAL if watched else UNWATCHED_PREVIEW_INTERVAL
+        if frame is not None and (changed and watched or now - self.last_preview >= interval):
             updated_at = write_current_screen(self.report_path, frame)
             if updated_at is not None:
                 self.preview_updated_at = updated_at
@@ -602,7 +609,8 @@ def main() -> None:
                         help="seconds between gameplay evidence frames")
     parser.add_argument("--player-x", type=float, default=0.50, help="player anchor, normalized")
     parser.add_argument("--player-y", type=float, default=0.47, help="player anchor, normalized")
-    parser.add_argument("--evidence-dir", type=Path, help="save periodic gameplay frames here")
+    parser.add_argument("--evidence-dir", type=Path, help="save gameplay frames here: periodically, or with --full-run "
+                             "only the last moments before each death")
     parser.add_argument("--report-path", type=Path,
                         default=Path(__file__).parent / "data" / "training-progress.jsonl",
                         help="append live JSONL training progress to this file")
@@ -617,9 +625,8 @@ def main() -> None:
     if args.full_run:
         args.control = True
         if args.evidence_dir is None:
-            args.evidence_dir = Path(__file__).parent / "run-evidence" / uuid.uuid4().hex[:12]
-        if args.evidence_interval == 1.5:
-            args.evidence_interval = 6.0
+            args.evidence_dir = screen_records.ROOT / uuid.uuid4().hex[:12]
+            screen_records.prune()
     if args.attach and not args.full_run:
         parser.error("--attach requires --full-run")
     durations = (args.seconds, args.action_seconds, args.evidence_interval, args.focus_timeout)
@@ -629,8 +636,6 @@ def main() -> None:
         parser.error("--pause-at-end requires --control")
     learning_enabled = args.control and not args.evaluate
     movement_stats = args.policy_dir / DATA_PATH.name if args.policy_dir else DATA_PATH
-    if args.evidence_dir:
-        args.evidence_dir.mkdir(parents=True, exist_ok=True)
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -657,10 +662,10 @@ def main() -> None:
         args.report_path, "session_started", run_id=run_id,
         deep_learning=args.deep_learning, evaluation=args.evaluate, max_runs=args.max_runs,
     )
-    evidence_run_dir = (args.evidence_dir / run_id
-                        if args.evidence_dir and args.full_run else args.evidence_dir)
-    if evidence_run_dir:
-        evidence_run_dir.mkdir(parents=True, exist_ok=True)
+    recorder = screen_records.RunRecorder() if args.full_run else None
+    checkpoint_saved_at = time.monotonic()
+    if args.evidence_dir and recorder is None:
+        args.evidence_dir.mkdir(parents=True, exist_ok=True)
     run_picks: list[str] = []
     run_levels = 0
     last_offer: tuple[list[str | None], float] = ([], float("-inf"))
@@ -1028,8 +1033,10 @@ def main() -> None:
                 )
                 print(f"{elapsed:.2f},-,-,-,-,-,0,0,0,0,0,0,{state}", flush=True)
                 tracker.reset()
-            if evidence_run_dir and (elapsed >= next_evidence or state != last_state):
-                output = evidence_run_dir / f"{elapsed:06.2f}-{state}.jpg"
+            if recorder is not None:
+                recorder.add(frame, elapsed, state)
+            elif args.evidence_dir and (elapsed >= next_evidence or state != last_state):
+                output = args.evidence_dir / f"{elapsed:06.2f}-{state}.jpg"
                 if not cv2.imwrite(str(output), frame):
                     raise RuntimeError(f"Could not save {output}")
                 next_evidence = elapsed + args.evidence_interval
@@ -1057,6 +1064,9 @@ def main() -> None:
                 if args.pause_at_end and active:
                     bridge.pause_game()
                 if args.full_run and game_over:
+                    recorder.save(args.evidence_dir / run_id)
+                    if args.evidence_dir.parent == screen_records.ROOT:
+                        screen_records.prune()
                     run_result = {
                         "run_id": run_id, "seconds": round(elapsed, 2),
                         "game_seconds": read_game_timer_seconds(
@@ -1080,8 +1090,10 @@ def main() -> None:
                     if args.max_runs and completed_runs >= args.max_runs:
                         print(f"run-limit: completed {completed_runs} runs", flush=True)
                         break
-                    if dqn is not None and learning_enabled:
+                    if (dqn is not None and learning_enabled
+                            and time.monotonic() - checkpoint_saved_at >= CHECKPOINT_INTERVAL):
                         dqn.save()
+                        checkpoint_saved_at = time.monotonic()
                     print(f"run-restart: completed={completed_runs}; preparing next Poe / Inlaid Library run", flush=True)
                     return_to_title_after_death(
                         bridge, args.focus_timeout, reporter=screen_reporter,
@@ -1091,8 +1103,6 @@ def main() -> None:
                         args.report_path, "run_started", run_id=run_id,
                         completed_runs=completed_runs,
                     )
-                    evidence_run_dir = args.evidence_dir / run_id
-                    evidence_run_dir.mkdir(parents=True, exist_ok=True)
                     run_picks = []
                     upgrades.new_run()
                     run_levels = 0

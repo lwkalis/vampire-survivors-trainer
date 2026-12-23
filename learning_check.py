@@ -73,7 +73,7 @@ def run_phase(report: Path, checkpoint: Path, policy_dir: Path, target: int, *, 
         "--evaluate" if evaluate else "--full-run",
         "--deep-learning", "--max-runs", str(target),
         "--report-path", str(report),
-        "--evidence-dir", str(report.with_suffix("")), "--evidence-interval", "60",
+        "--evidence-dir", str(report.with_suffix("")),
         "--checkpoint", str(checkpoint), "--policy-dir", str(policy_dir),
     ]
     with subprocess.Popen(command, cwd=ROOT) as trainer:

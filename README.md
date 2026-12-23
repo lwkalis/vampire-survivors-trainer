@@ -56,6 +56,8 @@ To watch from a phone or another computer on your network, start the dashboard a
 
 Clicking another window on the training PC takes focus from the game and ends the session, so watch from a second device. Use `--host 127.0.0.1` to keep the dashboard off the network.
 
+To spare the disk, screenshots of a run stay in memory and only the last 30 seconds before each death are saved, in `run-evidence/`. Older run images are deleted automatically; the newest 20 runs are kept.
+
 ## LAN dashboard
 
 Start the dashboard from the project directory:
