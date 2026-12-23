@@ -15,19 +15,21 @@ import uuid
 
 import cv2
 
+import screen_records
 import stop_request
+from learning_check import CHECKPOINT
 from scene_policy import MOVES, ScreenSpaceDodge, gameplay_hud_visible, pause_menu_visible
 from game_bridge import VampireSurvivorsBridge
 from xp_reward import (
     ChestPickupDetector, XPRewardTracker, health_bar_fill, level_up_visible,
-    weapon_selection_grid_visible, six_choice_grid_visible,
     treasure_overlay_candidate, xp_bar_fill,
 )
 from upgrade_policy import (
-    GoldCounter, KillCounter, UpgradeLearner, card_click_position, read_cards, read_game_over_heading,
+    GoldCounter, KillCounter, card_click_position, read_cards, read_game_over_heading,
     read_game_timer_seconds,
     read_screen_ocr, read_screen_text,
 )
+from upgrade_learner import UpgradeLearner
 
 
 DATA_PATH = Path(__file__).parent / "data" / "vision_policy.json"
@@ -37,6 +39,8 @@ MENU_POST_CLICK_DELAY = .30
 POE_CARD = (.645, .455)
 SCREEN_HEARTBEAT_INTERVAL = 2.0
 SCREEN_PREVIEW_INTERVAL = 3.0
+UNWATCHED_PREVIEW_INTERVAL = 60.0  # With no dashboard open.
+CHECKPOINT_INTERVAL = 1800.0  # Each save writes about 75 MB. Stopping always saves.
 UNKNOWN_SCREEN_OCR_INTERVAL = 5.0
 
 
@@ -59,6 +63,8 @@ def write_current_screen(path: Path | None, frame) -> str | None:
     preview = path.with_name("current-screen.jpg")
     temporary = path.with_name("current-screen.tmp.jpg")
     try:
+        height, width = frame.shape[:2]
+        frame = cv2.resize(frame, (960, round(960 * height / width)), interpolation=cv2.INTER_AREA)
         if not cv2.imwrite(str(temporary), frame, [cv2.IMWRITE_JPEG_QUALITY, 75]):
             return None
         temporary.replace(preview)
@@ -76,7 +82,7 @@ class ScreenStatusReporter:
         self.phase_started = 0.0
         self.phase_since: str | None = None
         self.last_heartbeat = 0.0
-        self.last_preview = 0.0
+        self.last_preview = float("-inf")
         self.preview_updated_at: str | None = None
         self.screen_text = ""
 
@@ -94,7 +100,9 @@ class ScreenStatusReporter:
             cleaned = " ".join(screen_text.split())
             if cleaned:
                 self.screen_text = cleaned[:800]
-        if frame is not None and (changed or now - self.last_preview >= SCREEN_PREVIEW_INTERVAL):
+        watched = stop_request.is_watching()
+        interval = SCREEN_PREVIEW_INTERVAL if watched else UNWATCHED_PREVIEW_INTERVAL
+        if frame is not None and (changed and watched or now - self.last_preview >= interval):
             updated_at = write_current_screen(self.report_path, frame)
             if updated_at is not None:
                 self.preview_updated_at = updated_at
@@ -142,6 +150,80 @@ def save_stats(counts: list[int], means: list[float], path: Path | None = None) 
 
 def _label_key(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", text.casefold())
+
+
+def is_game_over_text(text: str) -> bool:
+    """Recognize the Game Over heading, even with a few misread letters.
+
+    Enemies show through the lettering, so OCR may return "GAMEOVE1e".
+    """
+    key = _label_key(text)
+    if "gameover" in key or ("over" in key and "quit" in key):
+        return True
+    # Windows returns the whole screen as one line, so look for a stretch of
+    # text that is close enough, not a matching line.
+    return any(difflib.SequenceMatcher(None, key[start:start + 8], "gameover").ratio() >= .8
+               for start in range(len(key) - 7))
+
+
+def quit_button_visible(frame) -> bool:
+    """Read only the Quit button, which is plainer than the Game Over heading."""
+    height, width = frame.shape[:2]
+    button = frame[round(.60 * height):round(.76 * height),
+                   round(.40 * width):round(.60 * width)]
+    return _label_key(read_screen_text(button)) == "quit"
+
+
+def game_over_on_screen(frame, text: str) -> bool:
+    """Decide from the screen and its OCR text whether the run has ended.
+
+    Every step that depends on Game Over uses this, so that one step cannot
+    end a run that the next step then fails to recognize.
+    """
+    return is_game_over_text(text) or (
+        ScreenSpaceDodge.game_over_visible(frame) and not pause_menu_visible(frame)
+        and quit_button_visible(frame)
+    )
+
+
+class FrozenClock:
+    """Notice a run that ended without its Game Over screen being recognized.
+
+    In play the health bar is rarely hidden for long and the game clock always
+    runs. If the bar stays missing and the clock stands still, play is over.
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._missing_since: float | None = None
+        self._next_read = 0.0
+        self._clock: int | None = None
+
+    def check(self, frame, now: float, *, health_seen: bool) -> bool:
+        if health_seen:
+            self.reset()
+            return False
+        if self._missing_since is None:
+            self._missing_since = now
+        if now - self._missing_since < 6.0 or now < self._next_read:
+            return False
+        self._next_read = now + 4.0
+        previous, self._clock = self._clock, read_game_timer_seconds(frame)
+        return self._clock is not None and self._clock == previous
+
+
+def leave_unknown_menu(bridge: VampireSurvivorsBridge, frame) -> bool:
+    """Click a way out of a menu that no other check recognized."""
+    ocr = read_screen_ocr(frame)
+    if game_over_on_screen(frame, ocr[0]):
+        return False
+    for label in ("Skip", "Done", "Continue", "Confirm", "Close", "Back"):
+        if click_ocr_label(bridge, frame, label, ocr=ocr):
+            print(f"unknown-menu: clicked {label}; screen text: {ocr[0][:200]!r}", flush=True)
+            return True
+    return False
 
 
 def startup_screen_phase(screen: str) -> str:
@@ -237,9 +319,8 @@ def start_configured_run(
         else:
             frame = bridge.capture()
             if ScreenSpaceDodge.game_over_visible(frame):
-                screen = _label_key(read_screen_text(frame))
-                if ("gameover" in screen
-                        or ("over" in screen and "quit" in screen)):
+                screen = read_screen_text(frame)
+                if game_over_on_screen(frame, screen):
                     print("startup: Game Over found; returning to title", flush=True)
                     if reporter is not None:
                         reporter.publish(frame, "game-over", screen_text=screen)
@@ -305,7 +386,7 @@ def start_configured_run(
                 message = "startup: acknowledged the photosensitivity warning"
                 time.sleep(MENU_POST_CLICK_DELAY)
                 continue
-            if "gameover" in screen:
+            if game_over_on_screen(frame, screen_text):
                 print("startup: Game Over detected in OCR; returning to title", flush=True)
                 remaining = max(.1, deadline - time.monotonic())
                 return_to_title_after_death(bridge, remaining, reporter=reporter)
@@ -475,49 +556,37 @@ def return_to_title_after_death(
             over_heading = ""
             if ScreenSpaceDodge.game_over_visible(frame):
                 over_heading = _label_key(read_game_over_heading(frame))
+            over = "gameover" in over_heading or game_over_on_screen(frame, text)
             if reporter is not None:
-                if gameplay_hud_visible(frame):
+                if over:
+                    phase = "game-over"
+                elif gameplay_hud_visible(frame):
                     phase = "gameplay"
                 elif pause_visible:
                     phase = "pause-menu"
-                elif ("gameover" in over_heading or "gameover" in screen
-                      or ("over" in screen and "quit" in screen)):
-                    phase = "game-over"
                 else:
                     phase = "unknown-screen"
                 reporter.publish(frame, phase, screen_text=text)
-            if (("gameover" in over_heading or "gameover" in screen
-                 or ("over" in screen and "quit" in screen))
-                    and not (escape_tried and pause_visible)):
+            if over and not (escape_tried and pause_visible):
                 if quit_clicked:
                     if (click_ocr_label(bridge, frame, "Yes", ocr=ocr)
                             or click_ocr_label(bridge, frame, "Confirm", ocr=ocr)
                             or click_ocr_label(bridge, frame, "Continue", ocr=ocr)
                             or click_ocr_label(bridge, frame, "Quit", ocr=ocr)):
                         message = "restart: confirmed quitting the run"
+                    elif quit_button_visible(frame):
+                        bridge.click_client(.50, .69)
+                        message = "restart: clicking Quit again"
                     else:
                         message = "restart: waiting for quit confirmation"
                 elif click_ocr_label(bridge, frame, "Quit", ocr=ocr):
                     quit_clicked = True
                     message = "restart: clicked Quit on Game Over"
-                elif "gameover" in over_heading:
-                    height, width = frame.shape[:2]
-                    quit_button = frame[round(.65 * height):round(.725 * height),
-                                        round(.425 * width):round(.575 * width)]
-                    quit_text, _ = read_screen_ocr(quit_button, white_text=True, page_mode=7)
-                    if _label_key(quit_text) == "quit":
-                        bridge.click_client(.50, .69)
-                        quit_clicked = True
-                        message = "restart: clicked Quit on Game Over"
-                    elif not escape_tried:
-                        bridge.pause_game()
-                        escape_tried = True
-                        message = "restart: checking whether Escape opens run options"
-                    elif not revive_clicked and click_ocr_label(bridge, frame, "Revive", (.5, .866), ocr):
-                        revive_clicked = True
-                        message = "restart: using Revive to reach run options"
-                    else:
-                        message = "restart: waiting for Game Over controls"
+                elif quit_button_visible(frame):
+                    # The full-screen read missed the button's label.
+                    bridge.click_client(.50, .69)
+                    quit_clicked = True
+                    message = "restart: clicked Quit on Game Over"
                 elif not escape_tried:
                     bridge.pause_game()
                     escape_tried = True
@@ -586,7 +655,7 @@ def main() -> None:
     parser.add_argument("--evaluate", action="store_true",
                         help="run a saved DQN with greedy movement and frozen learning")
     parser.add_argument("--checkpoint", type=Path,
-                        default=DATA_PATH.parent / "visual_dqn_inlaid_library_8way.pt",
+                        default=CHECKPOINT,
                         help="DQN checkpoint to load and save")
     parser.add_argument("--policy-dir", type=Path,
                         help="directory containing movement and upgrade policy data")
@@ -600,7 +669,8 @@ def main() -> None:
                         help="seconds between gameplay evidence frames")
     parser.add_argument("--player-x", type=float, default=0.50, help="player anchor, normalized")
     parser.add_argument("--player-y", type=float, default=0.47, help="player anchor, normalized")
-    parser.add_argument("--evidence-dir", type=Path, help="save periodic gameplay frames here")
+    parser.add_argument("--evidence-dir", type=Path, help="save gameplay frames here: periodically, or with --full-run "
+                             "only the last moments before each death")
     parser.add_argument("--report-path", type=Path,
                         default=Path(__file__).parent / "data" / "training-progress.jsonl",
                         help="append live JSONL training progress to this file")
@@ -615,9 +685,8 @@ def main() -> None:
     if args.full_run:
         args.control = True
         if args.evidence_dir is None:
-            args.evidence_dir = Path(__file__).parent / "run-evidence" / uuid.uuid4().hex[:12]
-        if args.evidence_interval == 1.5:
-            args.evidence_interval = 6.0
+            args.evidence_dir = screen_records.ROOT / uuid.uuid4().hex[:12]
+            screen_records.prune()
     if args.attach and not args.full_run:
         parser.error("--attach requires --full-run")
     durations = (args.seconds, args.action_seconds, args.evidence_interval, args.focus_timeout)
@@ -627,8 +696,6 @@ def main() -> None:
         parser.error("--pause-at-end requires --control")
     learning_enabled = args.control and not args.evaluate
     movement_stats = args.policy_dir / DATA_PATH.name if args.policy_dir else DATA_PATH
-    if args.evidence_dir:
-        args.evidence_dir.mkdir(parents=True, exist_ok=True)
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -641,11 +708,13 @@ def main() -> None:
     pending_dqn: tuple[object, int] | None = None
     carried_reward = 0.0  # Earned on menus while a move waits for its next frame.
     if args.deep_learning:
-        from dqn_policy import DQN_MOVE_INDICES, VisualDQN
-        dqn = VisualDQN(args.checkpoint)
+        from dqn_policy import DQN_MOVE_INDICES, DeathWatch, Transition, VisualDQN, player_view
+        # Load replay memory now, so play never waits for it.
+        dqn = VisualDQN(args.checkpoint, load_replay=learning_enabled)
+        death_watch = DeathWatch()
         epsilon = 0.0 if args.evaluate else dqn.epsilon
         print(f"deep-learning: visual DQN on {dqn.device}; epsilon={epsilon:.3f}; "
-              f"steps={dqn.steps}; updates={dqn.updates}", flush=True)
+              f"steps={dqn.steps}; updates={dqn.updates}; remembered={len(dqn.replay)}", flush=True)
     upgrades = UpgradeLearner(args.policy_dir)
     run_id = uuid.uuid4().hex[:12]
     completed_runs = 0
@@ -653,12 +722,13 @@ def main() -> None:
         args.report_path, "session_started", run_id=run_id,
         deep_learning=args.deep_learning, evaluation=args.evaluate, max_runs=args.max_runs,
     )
-    evidence_run_dir = (args.evidence_dir / run_id
-                        if args.evidence_dir and args.full_run else args.evidence_dir)
-    if evidence_run_dir:
-        evidence_run_dir.mkdir(parents=True, exist_ok=True)
+    recorder = screen_records.RunRecorder() if args.full_run else None
+    checkpoint_saved_at = time.monotonic()
+    if args.evidence_dir and recorder is None:
+        args.evidence_dir.mkdir(parents=True, exist_ok=True)
     run_picks: list[str] = []
     run_levels = 0
+    last_offer: tuple[list[str | None], float] = ([], float("-inf"))
     run_chests = 0
     run_xp = 0.0
     counts, means = load_stats(movement_stats)
@@ -669,6 +739,9 @@ def main() -> None:
     tracker = XPRewardTracker()
     kill_counter = KillCounter()
     gold_counter = GoldCounter()
+    frozen_clock = FrozenClock()
+    waiting_since: float | None = None
+    unknown_menu_exits = 0  # Since the character was last seen alive.
     chest_detector = ChestPickupDetector(player_x=args.player_x, player_y=args.player_y)
     treasure_prompt_seen = False
     treasure_click_at = float("-inf")
@@ -696,9 +769,7 @@ def main() -> None:
             heading = _label_key(read_game_over_heading(frame))
             over_state_cache = "gameover" in heading
             if not over_state_cache:
-                text = _label_key(read_screen_text(frame))
-                over_state_cache = ("gameover" in text
-                                    or ("over" in text and "quit" in text))
+                over_state_cache = game_over_on_screen(frame, read_screen_text(frame))
             over_text_checked_at = now
         return over_state_cache
 
@@ -844,6 +915,8 @@ def main() -> None:
                 if focus_lost_since is None:
                     dqn_state = pending_dqn = None
                     carried_reward = 0.0
+                    if dqn is not None:
+                        death_watch.clear()
                     tracker.reset()
                     focus_lost_since = time.monotonic()
                     print("focus-lost: movement released; checking whether play needs pausing", flush=True)
@@ -885,6 +958,33 @@ def main() -> None:
             game_over = not (level_up or treasure) and confirmed_game_over(frame)
             paused = not (level_up or treasure or game_over) and pause_menu_visible(frame)
             active = not (level_up or treasure or game_over or paused) and gameplay_hud_visible(frame)
+            observed_health = (
+                health_bar_fill(frame, player_x=args.player_x, player_y=args.player_y)
+                if active else None
+            )
+            if active and args.full_run:
+                if frozen_clock.check(frame, now, health_seen=observed_health is not None):
+                    # A menu that is not recognized also stops the clock. Leave
+                    # it instead of counting the run as a death.
+                    if unknown_menu_exits < 3 and leave_unknown_menu(bridge, frame):
+                        unknown_menu_exits += 1
+                        frozen_clock.reset()
+                        action = None
+                        dqn_state = pending_dqn = None
+                        carried_reward = 0.0
+                        if dqn is not None:
+                            death_watch.clear()
+                        tracker.reset()
+                        time.sleep(MENU_POST_CLICK_DELAY)
+                        previous_time = time.monotonic()
+                        continue
+                    print("game-over: the game clock stopped without a readable Game Over screen",
+                          flush=True)
+                    active, game_over = False, True
+            else:
+                frozen_clock.reset()
+            if observed_health is not None:
+                unknown_menu_exits = 0
             if args.control and not active:
                 bridge.release_all()
             if active or level_up or game_over:
@@ -906,7 +1006,13 @@ def main() -> None:
                 diagnostic_text = unknown_ocr_text
                 if "interestedinthis" in _label_key(unknown_ocr_text):
                     phase = "unlock-menu"
+                elif waiting_since is None:
+                    waiting_since = now
+                elif args.control and args.full_run and now - waiting_since >= 8.0:
+                    leave_unknown_menu(bridge, frame)
+                    waiting_since = now
             else:
+                waiting_since = None
                 unknown_ocr_checked_at = 0.0
                 unknown_ocr_text = ""
             screen_reporter.publish(frame, phase, screen_text=diagnostic_text)
@@ -923,10 +1029,6 @@ def main() -> None:
                 click_treasure_prompt(treasure_state)
 
             if active or level_up or game_over or chest_collected:
-                observed_health = (
-                    health_bar_fill(frame, player_x=args.player_x, player_y=args.player_y)
-                    if active else None
-                )
                 new_kills = (kill_counter.sample(frame, now, final=game_over)
                              if active or game_over else 0)
                 lamp_event = bool(gold_counter.sample(frame, now, final=game_over)
@@ -953,22 +1055,40 @@ def main() -> None:
                     # pause the run, so their reward is added to the move that
                     # led there and it completes when play resumes.
                     if active:
-                        dqn_state = (dqn.reset(frame) if dqn_state is None
-                                     else dqn.advance(frame))
-                    elif game_over and pending_dqn is not None:
-                        dqn_state = dqn.advance(frame)
-                    if pending_dqn is not None:
-                        if active or game_over:
-                            old_state, old_action = pending_dqn
-                            loss = dqn.observe(old_state, old_action, carried_reward + total,
-                                               dqn_state, game_over)
-                            if loss is not None:
-                                print(f"dqn-update:steps={dqn.steps},updates={dqn.updates},"
-                                      f"loss={loss:.4f},epsilon={dqn.epsilon:.3f}", flush=True)
-                            pending_dqn = None
-                            carried_reward = 0.0
-                        else:
+                        view = player_view(frame, args.player_x, args.player_y)
+                        dqn_state = (dqn.reset(view, observed_health) if dqn_state is None
+                                     else dqn.advance(view, observed_health))
+                    ready = []  # Finished moves that are safe to learn from.
+                    if game_over:
+                        ready = [death_watch.died(tracker.weights.death)]
+                        if ready[0] is None and pending_dqn is not None:
+                            # The health bar never went missing, so the move in
+                            # progress is the best guess. Its reward already
+                            # includes the death penalty.
+                            ready = [Transition(*pending_dqn, carried_reward + total,
+                                                dqn_state, True)]
+                        pending_dqn = None
+                        carried_reward = 0.0
+                    elif not active:
+                        # Menus only open while the character is alive.
+                        ready = death_watch.alive()
+                        if pending_dqn is not None:
                             carried_reward += total
+                    elif pending_dqn is not None:
+                        ready = death_watch.add(
+                            Transition(*pending_dqn, carried_reward + total, dqn_state, False),
+                            now, health_seen=observed_health is not None,
+                        )
+                        pending_dqn = None
+                        carried_reward = 0.0
+                    if learning_enabled:
+                        for transition in ready:
+                            if transition is not None:
+                                dqn.remember(transition)
+                        loss = dqn.learn() if active or game_over else None
+                        if loss is not None and dqn.updates % 10 == 0:
+                            print(f"dqn-update:steps={dqn.steps},updates={dqn.updates},"
+                                  f"loss={loss:.4f},epsilon={dqn.epsilon:.3f}", flush=True)
                 if active or state != last_state:
                     write_progress_report(
                         args.report_path, "progress", run_id=run_id,
@@ -1003,8 +1123,10 @@ def main() -> None:
                 )
                 print(f"{elapsed:.2f},-,-,-,-,-,0,0,0,0,0,0,{state}", flush=True)
                 tracker.reset()
-            if evidence_run_dir and (elapsed >= next_evidence or state != last_state):
-                output = evidence_run_dir / f"{elapsed:06.2f}-{state}.jpg"
+            if recorder is not None:
+                recorder.add(frame, elapsed, state)
+            elif args.evidence_dir and (elapsed >= next_evidence or state != last_state):
+                output = args.evidence_dir / f"{elapsed:06.2f}-{state}.jpg"
                 if not cv2.imwrite(str(output), frame):
                     raise RuntimeError(f"Could not save {output}")
                 next_evidence = elapsed + args.evidence_interval
@@ -1032,6 +1154,9 @@ def main() -> None:
                 if args.pause_at_end and active:
                     bridge.pause_game()
                 if args.full_run and game_over:
+                    recorder.save(args.evidence_dir / run_id)
+                    if args.evidence_dir.parent == screen_records.ROOT:
+                        screen_records.prune()
                     run_result = {
                         "run_id": run_id, "seconds": round(elapsed, 2),
                         "game_seconds": read_game_timer_seconds(
@@ -1055,8 +1180,10 @@ def main() -> None:
                     if args.max_runs and completed_runs >= args.max_runs:
                         print(f"run-limit: completed {completed_runs} runs", flush=True)
                         break
-                    if dqn is not None and learning_enabled:
+                    if (dqn is not None and learning_enabled
+                            and time.monotonic() - checkpoint_saved_at >= CHECKPOINT_INTERVAL):
                         dqn.save()
+                        checkpoint_saved_at = time.monotonic()
                     print(f"run-restart: completed={completed_runs}; preparing next Poe / Inlaid Library run", flush=True)
                     return_to_title_after_death(
                         bridge, args.focus_timeout, reporter=screen_reporter,
@@ -1066,9 +1193,8 @@ def main() -> None:
                         args.report_path, "run_started", run_id=run_id,
                         completed_runs=completed_runs,
                     )
-                    evidence_run_dir = args.evidence_dir / run_id
-                    evidence_run_dir.mkdir(parents=True, exist_ok=True)
                     run_picks = []
+                    upgrades.new_run()
                     run_levels = 0
                     run_chests = 0
                     run_xp = 0.0
@@ -1087,6 +1213,8 @@ def main() -> None:
                     dqn_state = None
                     pending_dqn = None
                     carried_reward = 0.0
+                    if dqn is not None:
+                        death_watch.clear()
                     action = None
                     last_state = None
                     next_evidence = 0.0
@@ -1099,12 +1227,20 @@ def main() -> None:
 
             if level_up and args.full_run:
                 bridge.release_all()
-                run_levels += 1
                 cards, raw = read_cards(frame)
-                choice_index = upgrades.choose(cards, raw)
+                if cards == last_offer[0] and now - last_offer[1] < 3.0:
+                    # The same cards again means the last click was missed.
+                    upgrades.undo_choice()
+                    run_picks.pop()
+                else:
+                    run_levels += 1
+                last_offer = (cards, time.monotonic())
+                choice_index = upgrades.choose(
+                    cards, raw, seconds=elapsed, explore=learning_enabled,
+                )
                 chosen = cards[choice_index]
                 print(
-                    f"upgrade-cards:{json.dumps({'cards': cards, 'raw': raw}, ensure_ascii=False)}",
+                    f"upgrade-cards:{json.dumps({'cards': cards, 'raw': raw, 'values': upgrades.last_values}, ensure_ascii=False)}",
                     flush=True,
                 )
                 print(f"upgrade-choice:slot={choice_index + 1},name={chosen or 'OCR-unknown'}", flush=True)
@@ -1124,7 +1260,10 @@ def main() -> None:
 
             if active:
                 if dqn is not None and dqn_state is not None:
-                    dqn_action = dqn.act(dqn_state, explore=learning_enabled)
+                    dqn_action = dqn.act(
+                        dqn_state, explore=learning_enabled,
+                        guide=lambda: policy.observe(frame).choice,
+                    )
                     choice = DQN_MOVE_INDICES[dqn_action]
                     action = (choice, 0.0)
                 else:
@@ -1144,6 +1283,8 @@ def main() -> None:
                         action = None
                         dqn_state = pending_dqn = None
                         carried_reward = 0.0
+                        if dqn is not None:
+                            death_watch.clear()
                         tracker.reset()
                         previous_time = time.monotonic()
                         print(

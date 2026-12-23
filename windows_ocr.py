@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import atexit
+import base64
 import json
 from pathlib import Path
 import queue
 import subprocess
 import threading
+
+import cv2
+import numpy as np
 
 SCRIPT = Path(__file__).with_name("windows_ocr.ps1")
 START_TIMEOUT = 30.0
@@ -47,11 +51,18 @@ def stop() -> None:
         _worker = None
 
 
-def recognize(path: Path) -> dict:
-    """Return the OCR result for an image file, or {"error": reason}."""
+def recognize(image: np.ndarray) -> dict:
+    """Return the OCR result for an image, or {"error": reason}.
+
+    The image goes through the pipe, so reading the screen never writes to disk.
+    """
+    encoded, data = (cv2.imencode(".png", image, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                     if image.size else (False, None))
+    if not encoded:
+        return {"error": "OCR failed: the image could not be encoded"}
     try:
         worker = _worker if _worker is not None and _worker.poll() is None else _start()
-        worker.stdin.write(f"{path}\n")
+        worker.stdin.write(base64.b64encode(data).decode("ascii") + "\n")
         worker.stdin.flush()
         answer = _answers.get(timeout=READ_TIMEOUT)
         parsed = json.loads(answer)

@@ -129,34 +129,52 @@ def six_choice_grid_visible(frame_bgr: np.ndarray) -> bool:
     columns_present = all(any(row[column] for row in detected) for column in range(2))
     return rows_with_both_columns >= 2 and columns_present
 
-def weapon_selection_grid_visible(frame_bgr: np.ndarray) -> bool:
-    """Detect the wide four-column, five-row Weapon Selection panel."""
+# Where the Weapon Selection cells sit, as (columns, rows) of screen fractions.
+# The game scales this panel differently from one screen setup to another.
+_WEAPON_GRID_LAYOUTS = (
+    (((.174, .329), (.332, .487), (.490, .646), (.648, .803)),
+     ((.212, .301), (.306, .394), (.399, .487), (.492, .581), (.585, .674))),
+    (((.045, .275), (.28, .505), (.51, .735), (.74, .965)),
+     ((.20, .305), (.305, .41), (.41, .515), (.515, .62), (.62, .73))),
+)
+
+
+def weapon_selection_cards(frame_bgr: np.ndarray) -> list[tuple[float, float, float, float]]:
+    """Return each item cell of the Weapon Selection grid, or [] if it is not open.
+
+    Cells are (left, top, right, bottom) screen fractions in reading order. The
+    red SKIP button follows the last item, so it also tells how many there are.
+    """
     height, width = frame_bgr.shape[:2]
-    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    columns = ((.045, .275), (.28, .505), (.51, .735), (.74, .965))
-    rows = ((.20, .305), (.305, .41), (.41, .515), (.515, .62), (.62, .73))
-    detected = [[False] * len(columns) for _ in rows]
-    for row_index, (top, bottom) in enumerate(rows):
-        for column_index, (left, right) in enumerate(columns):
-            crop = hsv[round(top * height):round(bottom * height),
-                       round(left * width):round(right * width)]
+    for columns, rows in _WEAPON_GRID_LAYOUTS:
+        cells = [(left, top, right, bottom) for top, bottom in rows for left, right in columns]
+        cards: list[bool] = []
+        for left, top, right, bottom in cells:
+            margin = .2 * (bottom - top)
+            crop = frame_bgr[round((top + margin) * height):round((bottom - margin) * height):2,
+                             round(left * width):round(right * width):2, :3]
             if crop.size == 0:
-                continue
-            central = crop[round(.20 * crop.shape[0]):round(.80 * crop.shape[0])]
-            neutral = ((central[:, :, 1] < 95) & (central[:, :, 2] > 75)
-                       & (central[:, :, 2] < 235))
-            column_fill = neutral.mean(axis=0) > .48
-            edges = np.diff(np.pad(column_fill.astype(np.int8), (1, 1)))
+                break
+            hsv = cv2.cvtColor(np.ascontiguousarray(crop), cv2.COLOR_BGR2HSV)
+            hue, saturation, value = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+            red = ((hue < 8) | (hue > 172)) & (saturation > 170) & (value > 120)
+            if float(red.mean()) > .6:
+                if len(cards) >= 4 and sum(cards) >= .8 * len(cards):
+                    return cells[:len(cards)]
+                break
+            neutral = (saturation < 95) & (value > 75) & (value < 235)
+            edges = np.diff(np.pad((neutral.mean(axis=0) > .48).astype(np.int8), (1, 1)))
             starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
             longest = int(np.max(ends - starts)) if len(starts) else 0
-            detected[row_index][column_index] = (
-                float(np.mean(neutral)) >= .27
-                and longest / max(crop.shape[1], 1) >= .62
-            )
-    complete_rows = sum(sum(row) >= 3 for row in detected)
-    complete_columns = all(sum(row[column] for row in detected) >= 4
-                           for column in range(len(columns)))
-    return complete_rows >= 4 and complete_columns
+            cards.append(float(neutral.mean()) >= .27 and longest / crop.shape[1] >= .5)
+            if len(cards) == 4 and sum(cards) < 3:
+                break  # The first row is not a row of cards.
+    return []
+
+
+def weapon_selection_grid_visible(frame_bgr: np.ndarray) -> bool:
+    """Detect the four-column Weapon Selection panel."""
+    return bool(weapon_selection_cards(frame_bgr))
 
 
 def _dominant_color_fraction(panel: np.ndarray, size: tuple[int, int]) -> float:

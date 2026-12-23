@@ -292,6 +292,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(HTML)
             return
         if route == "/api/status":
+            try:
+                stop_request.mark_watching()
+            except OSError:
+                pass  # The preview only updates less often.
             pid = trainer_pid()
             check = learning_check.latest_check()
             phase_report = active_check_report(check, pid)

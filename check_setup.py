@@ -60,7 +60,7 @@ def main() -> None:
 
     try:
         import torch
-        from dqn_policy import VisualDQN
+        from dqn_policy import Transition, VisualDQN, player_view
     except ImportError as exc:
         print(f"PyTorch: not available ({exc})")
         return
@@ -68,18 +68,19 @@ def main() -> None:
           f"{torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none (using CPU)'}")
     with tempfile.TemporaryDirectory() as folder:
         # A throwaway network, so the real checkpoint is never touched.
-        dqn = VisualDQN(Path(folder) / "check.pt", warmup=64, train_every=1)
-        state = dqn.reset(frame)
-        dqn.steps = 1
+        dqn = VisualDQN(Path(folder) / "check.pt", warmup=64)
+        view = player_view(frame)
+        state = dqn.reset(view)
         for _ in range(64):
-            dqn.observe(state, 0, 0.0, state, False)
+            dqn.remember(Transition(state, 0, 0.0, state, False))
+        view_ms, _ = timed(lambda: player_view(frame), 20)
         act_ms, _ = timed(lambda: dqn.act(state, explore=False), 20)
-        train_ms, _ = timed(lambda: dqn.observe(state, 0, 0.0, state, False), 20)
+        train_ms, _ = timed(lambda: dqn.learn(), 20)
     print(f"choosing a move: {act_ms:.1f} ms; one learning update: {train_ms:.1f} ms")
 
-    # The trainer updates every 4th step, reads both counters once a second,
+    # The trainer learns once per move, reads both counters once a second,
     # and then waits out the action period (0.24 s by default).
-    work_ms = capture_ms + checks_ms + act_ms + train_ms / 4
+    work_ms = capture_ms + checks_ms + view_ms + act_ms + train_ms
     per_second = 1000 / (work_ms + 240)
     per_second_with_reads = per_second * max(0.0, 1 - (kill_ms + gold_ms) / 1000)
     print(f"estimated decisions per second: {per_second_with_reads:.1f}")

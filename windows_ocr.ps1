@@ -1,4 +1,4 @@
-# Read image paths from stdin, one per line, and answer each with one line of
+# Read base64 images from stdin, one per line, and answer each with one line of
 # JSON. Staying alive avoids paying PowerShell's start-up cost on every read.
 
 $ErrorActionPreference = 'Stop'
@@ -32,11 +32,10 @@ if ($null -eq $engine) {
     throw 'Windows OCR has no recognizer for the current user languages.'
 }
 
-function Read-Image([string]$ImagePath) {
-$path = [System.IO.Path]::GetFullPath($ImagePath)
+function Read-Image([string]$ImageData) {
 $stage = 'open image stream'
 Write-Verbose $stage
-$netStream = [System.IO.File]::OpenRead($path)
+$netStream = New-Object System.IO.MemoryStream (,[System.Convert]::FromBase64String($ImageData))
 $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($netStream)
 $stage = 'decode image'
 Write-Verbose $stage
@@ -89,9 +88,9 @@ $reader = New-Object System.IO.StreamReader ([Console]::OpenStandardInput()), $u
 $writer = New-Object System.IO.StreamWriter ([Console]::OpenStandardOutput()), $utf8
 $writer.AutoFlush = $true
 $writer.WriteLine('ready')
-while ($null -ne ($imagePath = $reader.ReadLine())) {
+while ($null -ne ($imageData = $reader.ReadLine())) {
     try {
-        $answer = Read-Image $imagePath
+        $answer = Read-Image $imageData
     } catch {
         $answer = @{ error = [string]$_.Exception.Message } | ConvertTo-Json -Compress
     }

@@ -17,7 +17,7 @@ import stop_request
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
-CHECKPOINT = DATA / "visual_dqn_inlaid_library_8way.pt"
+CHECKPOINT = DATA / "visual_dqn_inlaid_library_v2.pt"
 CHECKS_DIR = DATA / "learning-checks"
 PHASES = {"baseline": 10, "training": 20, "followup": 10}
 
@@ -73,7 +73,7 @@ def run_phase(report: Path, checkpoint: Path, policy_dir: Path, target: int, *, 
         "--evaluate" if evaluate else "--full-run",
         "--deep-learning", "--max-runs", str(target),
         "--report-path", str(report),
-        "--evidence-dir", str(report.with_suffix("")), "--evidence-interval", "60",
+        "--evidence-dir", str(report.with_suffix("")),
         "--checkpoint", str(checkpoint), "--policy-dir", str(policy_dir),
     ]
     with subprocess.Popen(command, cwd=ROOT) as trainer:
@@ -108,7 +108,7 @@ def main() -> int:
         shutil.copyfile(baseline, trained)
         for policy_dir in (frozen_policy, training_policy):
             policy_dir.mkdir()
-            for filename in ("vision_policy.json", "upgrade_policy.json"):
+            for filename in ("vision_policy.json", "upgrade_history.jsonl"):
                 source = DATA / filename
                 if source.is_file():
                     shutil.copyfile(source, policy_dir / filename)

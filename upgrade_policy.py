@@ -1,32 +1,27 @@
-"""OCR and outcome-informed ranking for Vampire Survivors level-up cards."""
+"""OCR for Vampire Survivors level-up cards and gameplay counters."""
 
 from __future__ import annotations
 
 import difflib
 import csv
 import io
-import json
-import math
 import os
-import random
 import re
 import subprocess
-import tempfile
+import unicodedata
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 import windows_ocr
-from xp_reward import six_choice_grid_visible, weapon_selection_grid_visible
+from xp_reward import six_choice_grid_visible, weapon_selection_cards
 
 
 ROOT = Path(__file__).parent
-STATS_PATH = ROOT / "data" / "upgrade_policy.json"
-HISTORY_PATH = ROOT / "data" / "upgrade_history.jsonl"
 
-# Static priors favor survival, reliable damage, and leveling. Run evidence
-# updates these scores gradually; a few noisy games cannot overturn the priors.
+# The upgrade learner's starting belief: it favors survival, reliable damage,
+# and leveling until results from real runs say otherwise.
 BASE_VALUE = {
     "Laurel": 9.5, "Armor": 9.0, "Duplicator": 8.8, "Empty Tome": 8.6,
     "Pummarola": 8.4, "Garlic": 8.2, "Attractorb": 8.0, "Crown": 7.9,
@@ -37,13 +32,20 @@ BASE_VALUE = {
     "Peachone": 7.0, "Ebony Wings": 7.0, "Phiera Der Tuphello": 7.2,
     "Eight The Sparrow": 7.2, "Vento Sacro": 7.3, "Glass Fandango": 7.3,
     "Bracelet": 6.8, "Unearthly Bolt": 7.6, "Ammo Appalate": 7.4,
+    "Santa Water": 8.0, "Cross": 7.4, "Knife": 6.3, "Khukuri": 6.8,
+    "Fleuret": 6.8, "Garneton": 6.8, "Magi-Stone": 6.5, "Pako Battiliar": 6.5,
+    "Penshin Fatcha": 7.0, "Arma Dio": 6.5, "Greatest Jubilee": 6.5,
+    "Town Sword": 6.8, "Super Missile": 6.8, "The Splashers": 6.8, "Flamberge": 6.8,
+    "Pressure Point": 6.8, "Triangle Kick": 6.8, "Twin Dragon": 6.8, "Spirit Rings": 6.8,
+    "Saber Machine Gun": 6.8, "Eagle Gun": 6.8, "Sanguine Star": 6.8, "Bullova": 6.8,
+    "Glaive": 6.8, "Emerald Rapture": 6.8, "Victory Sword": 7.2, "Flames of Misspell": 7.2,
     "Gaze of Gaea": 7.8, "Axe": 6.5, "Parma Aegis": 8.6,
-    "Clock Lancet": 7.4, "Wings": 7.3, "Tiragisu": 7.2,
+    "Clock Lancet": 7.4, "Wings": 7.3, "Tiragisu": 9.2,
     "Hollow Heart": 7.2, "Spellbinder": 7.0, "Candelabrador": 7.0,
     "Bracer": 6.9, "Growth": 6.9, "Awake": 8.2, "Sarabande of Healing": 8.0,
     "Clover": 6.3, "Stone Mask": 5.8, "Silver Ring": 6.2,
     "Gold Ring": 4.0, "Metaglio Left": 6.8, "Metaglio Right": 3.8,
-    "Skull O'Maniac": 2.8, "Torrona's Box": 4.3, "Curse": 2.0,
+    "Skull O'Maniac": 2.8, "Torrona's Box": 4.3, "Karoma's Mana": 6.5, "Curse": 2.0,
     "Greed": 3.8, "Move Speed": 5.8, "Recovery": 6.5,
     "Max Health": 6.4, "Might": 7.2, "Area": 6.9, "Amount": 8.7,
     "Cooldown": 8.5, "Duration": 6.7, "Magnet": 7.4,
@@ -57,30 +59,54 @@ _CARD_ROWS = ((.245, .39), (.39, .535), (.535, .68), (.68, .825))
 _CARD_Y = (.317, .462, .608, .753)
 
 
+# Stats, not card titles. Only the themed six-card grid offers them by name.
+_STAT_NAMES = {"Curse", "Greed", "Move Speed", "Recovery", "Max Health", "Might", "Area",
+               "Amount", "Cooldown", "Duration", "Magnet", "Reroll", "Skip", "Banish"}
+
+
+# Titles that Windows OCR garbles too much for a similarity match, by title key.
+_MISREADS = {"purrunarola": "Pummarola", "eqnkuri": "Khukuri", "yqukuri": "Khukuri",
+             "tiukuri": "Khukuri"}
+
+
+def _title_key(text: str) -> str:
+    """Reduce text to letters, joining ones that OCR confuses ("rn" for "m")."""
+    plain = unicodedata.normalize("NFKD", text.lower())
+    return re.sub(r"[^a-z]+", "", plain).replace("rn", "m").replace("nn", "m")
+
+
+def _similarity(text: str, key: str) -> float:
+    return difflib.SequenceMatcher(None, text, key, autojunk=False).ratio()
+
+
 def _match_name(lines: list[str]) -> str | None:
-    # First search exact known titles. OCR lines on one card are isolated from
-    # the side panel, avoiding false matches on the player's current stats.
-    # A title line wins over names mentioned in a description ("high Area").
-    for line in lines:
-        title = re.sub(r"[^a-z0-9']+", " ", line.lower()).strip()
-        for name in BASE_VALUE:
-            if title == re.sub(r"[^a-z0-9']+", " ", name.lower()).strip():
-                return _ALIASES.get(name, name)
-    text = re.sub(r"[^a-z0-9']+", " ", " ".join(lines).lower()).strip()
-    for name in sorted(BASE_VALUE, key=len, reverse=True):
-        key = re.sub(r"[^a-z0-9']+", " ", name.lower()).strip()
-        if text == key or f" {key} " in f" {text} ":
-            return _ALIASES.get(name, name)
-    # Handle small OCR substitutions such as "Duplicat0r" without accepting
-    # arbitrary description words as upgrade titles.
-    for line in lines:
-        cleaned = re.sub(r"[^a-z0-9']+", " ", line.lower()).strip()
-        for word in cleaned.split():
-            best = difflib.get_close_matches(word, [n.lower() for n in BASE_VALUE], n=1, cutoff=.82)
-            if best and len(word) >= 5:
-                original = next(name for name in BASE_VALUE if name.lower() == best[0])
-                return _ALIASES.get(original, original)
-    return None
+    """Find the card's title among its OCR lines.
+
+    A title is a whole line, sometimes with the "New!" badge on its end, or
+    is split with one word per line. Names inside a description do not count.
+    """
+    titles = [_title_key(re.sub(r"\bnew\b.*", "", line, flags=re.IGNORECASE)) for line in lines]
+    for title in titles:
+        if title in _MISREADS:
+            return _MISREADS[title]
+    best_name, best_rank = None, (0.0, 0)
+    for name in BASE_VALUE:
+        if name in _STAT_NAMES:
+            continue
+        key = _title_key(name)
+        score = max((_similarity(title, key) for title in titles), default=0.0)
+        words = [_title_key(word) for word in name.split()]
+        if len(words) == 2:
+            # "Lightning" and "Ring" may be separate lines, in either order.
+            score = max(score, min(max((_similarity(title, word) for title in titles), default=0.0)
+                                   for word in words))
+        # Short names need a closer match. Between equal matches the longer
+        # name wins, so "Ebony" and "Wings" is not read as "Wings".
+        if score >= (.90 if len(key) <= 5 else .76):
+            rank = (round(score, 1), len(key))
+            if rank > best_rank:
+                best_name, best_rank = name, rank
+    return _ALIASES.get(best_name, best_name) if best_name else None
 
 
 def _match_grid_upgrade(lines: list[str]) -> str | None:
@@ -96,15 +122,10 @@ def _match_grid_upgrade(lines: list[str]) -> str | None:
 def read_cards(frame: np.ndarray) -> tuple[list[str | None], list[str]]:
     """OCR the four-card list or the alternate two-column six-card grid."""
     h, w = frame.shape[:2]
-    weapon_grid = weapon_selection_grid_visible(frame)
+    weapon_grid = weapon_selection_cards(frame)
     tuna_grid = not weapon_grid and six_choice_grid_visible(frame)
     if weapon_grid:
-        boxes = [(left, top, right, bottom)
-                 for row, (top, bottom) in enumerate(
-                     ((.20, .305), (.305, .41), (.41, .515), (.515, .62), (.62, .73)))
-                 for column, (left, right) in enumerate(
-                     ((.045, .275), (.28, .505), (.51, .735), (.74, .965)))
-                 if not (row == 4 and column == 3)]
+        boxes = weapon_grid
     elif tuna_grid:
         boxes = [(left, top, right, bottom)
                  for top, bottom in ((.24, .445), (.445, .63), (.63, .825))
@@ -113,30 +134,13 @@ def read_cards(frame: np.ndarray) -> tuple[list[str | None], list[str]]:
         boxes = [(.34, top, .67, bottom) for top, bottom in _CARD_ROWS]
     found: list[str | None] = []
     raw: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="vs-cards-") as folder:
-        for index, (left, top, right, bottom) in enumerate(boxes):
-            crop = frame[round(top * h):round(bottom * h),
-                         round(left * w):round(right * w)]
-            if os.name != "nt":
-                text, lines = read_screen_ocr(crop)
-                line_text = [str(item.get("text", "")) for item in lines]
-                card_lines = line_text or text.splitlines()
-                found.append(_match_grid_upgrade(card_lines) if tuna_grid else _match_name(card_lines))
-                raw.append(" | ".join(line_text) if line_text else text)
-                continue
-            path = Path(folder) / f"card-{index}.png"
-            if crop.size == 0 or not cv2.imwrite(str(path), crop):
-                found.append(None)
-                raw.append("")
-                continue
-            parsed = windows_ocr.recognize(path)
-            if "error" in parsed:
-                found.append(None)
-                raw.append(str(parsed["error"])[-400:])
-                continue
-            lines = [str(item.get("text", "")) for item in _ocr_lines(parsed)]
-            found.append(_match_grid_upgrade(lines) if tuna_grid else _match_name(lines))
-            raw.append(" | ".join(lines))
+    for left, top, right, bottom in boxes:
+        crop = frame[round(top * h):round(bottom * h),
+                     round(left * w):round(right * w)]
+        text, lines = read_screen_ocr(crop)
+        card_lines = [str(item.get("text", "")) for item in lines] or text.splitlines()
+        found.append(_match_grid_upgrade(card_lines) if tuna_grid else _match_name(card_lines))
+        raw.append(" | ".join(card_lines))
     if (not (weapon_grid or tuna_grid) and found[-1] is None
             and not re.search(r"\b(new|level)\b", raw[-1], re.IGNORECASE)):
         # With three cards the fourth row holds only the "Increase your Luck"
@@ -147,9 +151,10 @@ def read_cards(frame: np.ndarray) -> tuple[list[str | None], list[str]]:
 
 def card_click_position(index: int, frame: np.ndarray) -> tuple[float, float]:
     """Return normalized click coordinates for a card in its visible layout."""
-    if weapon_selection_grid_visible(frame):
-        row, column = divmod(index, 4)
-        return ((.16, .39, .62, .85)[column], (.25, .355, .46, .565, .67)[row])
+    weapon_grid = weapon_selection_cards(frame)
+    if weapon_grid:
+        left, top, right, bottom = weapon_grid[index]
+        return (left + right) / 2, (top + bottom) / 2
     if six_choice_grid_visible(frame):
         row, column = divmod(index, 2)
         return ((.27, .73)[column], (.35, .54, .735)[row])
@@ -214,18 +219,14 @@ def read_screen_ocr(
                           "height": bottom - top})
         return "\n".join(str(line["text"]) for line in lines), lines
 
-    with tempfile.TemporaryDirectory(prefix="vs-screen-") as folder:
-        path = Path(folder) / "screen.png"
-        if not cv2.imwrite(str(path), frame):
-            return "", []
-        parsed = windows_ocr.recognize(path)
-        if "error" in parsed:
-            return "", []
-        text = str(parsed.get("text", ""))
-        if digits_only or whitelist is not None:
-            # Windows OCR has no character whitelist; drop the spaces it adds.
-            text = "".join(text.split())
-        return text, _ocr_lines(parsed)
+    parsed = windows_ocr.recognize(frame)
+    if "error" in parsed:
+        return "", []
+    text = str(parsed.get("text", ""))
+    if digits_only or whitelist is not None:
+        # Windows OCR has no character whitelist; drop the spaces it adds.
+        text = "".join(text.split())
+    return text, _ocr_lines(parsed)
 
 
 def _ocr_lines(parsed: dict) -> list[dict[str, object]]:
@@ -366,80 +367,6 @@ def read_game_timer_seconds(frame: np.ndarray, *, maximum: float | None = None) 
 def read_screen_text(frame: np.ndarray) -> str:
     """Read all visible text on a game screen."""
     return read_screen_ocr(frame)[0]
-
-
-class UpgradeLearner:
-    """Rank visible cards and learn shared outcome associations across runs."""
-
-    def __init__(self, policy_dir: Path | None = None) -> None:
-        self.stats: dict[str, dict[str, float]] = {}
-        self.stats_path = policy_dir / STATS_PATH.name if policy_dir else STATS_PATH
-        self.history_path = policy_dir / HISTORY_PATH.name if policy_dir else HISTORY_PATH
-        try:
-            saved = json.loads(self.stats_path.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
-                self.stats = saved
-        except (OSError, ValueError, TypeError):
-            pass
-
-    def choose(self, cards: list[str | None], raw: list[str] | None = None) -> int:
-        raw = raw or []
-        is_new = [bool(re.search(r"\bnew\b", raw[i], re.IGNORECASE))
-                  if i < len(raw) else False for i in range(len(cards))]
-        available = [i for i, name in enumerate(cards) if name]
-        owned = [i for i in available if not is_new[i]]
-        if owned:
-            available = owned
-        else:
-            # OCR can read a card's New! badge even when it misses the title.
-            # Prefer a readable non-new card over a new weapon in that case.
-            readable_owned = [i for i in range(len(cards))
-                              if i < len(raw) and raw[i].strip() and not is_new[i]]
-            if readable_owned:
-                return random.choice(readable_owned)
-        if not available:
-            # Never systematically favor the top card when OCR misses every
-            # title. Selection remains unbiased until the OCR can identify it.
-            return random.randrange(len(cards)) if cards else 0
-        total = sum(float(item.get("count", 0)) for item in self.stats.values())
-        def score(index: int) -> float:
-            name = cards[index]
-            assert name is not None
-            item = self.stats.get(name, {})
-            count = float(item.get("count", 0))
-            mean = float(item.get("mean", .5))
-            exploration = .45 * math.sqrt(math.log(total + 2) / (count + 1))
-            learned = .70 * (mean - .5)
-            return BASE_VALUE.get(name, 5.0) + learned + min(exploration, .7)
-        best = max(score(index) for index in available)
-        tied = [index for index in available if abs(score(index) - best) < 1e-9]
-        return random.choice(tied)
-
-    def record_run(self, run: dict[str, object]) -> None:
-        reported_picks = sorted(set(str(x) for x in run.get("picks", []) if x))
-        # Keep OCR misses in history for debugging, but don't train a shared
-        # preference for a slot number whose actual upgrade title is unknown.
-        picks = [name for name in reported_picks
-                 if not name.lower().startswith("unknown card slot ")]
-        seconds = float(run.get("seconds", 0))
-        levels = float(run.get("levels", 0))
-        chests = float(run.get("chests", 0))
-        # A bounded terminal score includes survival, progression, and chest
-        # collection. It is a comparative training signal, not a game rating.
-        outcome = min(1.0, max(0.0, .62 * min(seconds / 900.0, 1.0)
-                               + .23 * min(levels / 30.0, 1.0)
-                               + .15 * min(chests / 10.0, 1.0)))
-        for name in picks:
-            item = self.stats.setdefault(name, {"count": 0, "mean": .5})
-            n = float(item.get("count", 0)) + 1
-            item["mean"] = float(item.get("mean", .5)) + (outcome - float(item.get("mean", .5))) / n
-            item["count"] = n
-        self.stats_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.stats_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.stats, indent=2, sort_keys=True), encoding="utf-8")
-        temporary.replace(self.stats_path)
-        with self.history_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({**run, "outcome": outcome}, sort_keys=True) + "\n")
 
 
 def card_click_y(index: int) -> float:

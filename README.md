@@ -22,6 +22,12 @@ bash run-local.sh --full-run --deep-learning
 
 The trainer saves its DQN checkpoint and policy data under `data/`. Those runtime files are ignored by Git. The bundled chest sprite template is optional; without it, the trainer still handles chest reward screens but does not track unopened chests by sprite.
 
+The DQN sees a color view of the area around the character, plus its health. While it explores, it holds each random direction for one to two seconds or follows the built-in dodge rules. A model saved by an older version has a different shape and is not loaded; training starts a new file and leaves the old one in `data/`.
+
+Upgrade choices are learned too, separately from movement. After each run, every pick is scored by how much longer the run lasted than others that got that far, taking into account what was already owned. The first picks follow a rough ranking and the known weapon evolutions. Results are kept in `data/upgrade_history.jsonl`.
+
+To check the learning code without the game, run `python check_learning.py` from the project environment.
+
 ## Windows
 
 Install Python 3.12 and, for an NVIDIA card, a current NVIDIA driver. Then, from the project folder in PowerShell:
@@ -49,6 +55,8 @@ To watch from a phone or another computer on your network, start the dashboard a
 ```
 
 Clicking another window on the training PC takes focus from the game and ends the session, so watch from a second device. Use `--host 127.0.0.1` to keep the dashboard off the network.
+
+To spare the disk, screenshots of a run stay in memory and only the last 30 seconds before each death are saved, in `run-evidence/`. Older run images are deleted automatically; the newest 20 runs are kept.
 
 ## LAN dashboard
 
