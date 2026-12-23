@@ -15,6 +15,7 @@ import uuid
 
 import cv2
 
+import stop_request
 from scene_policy import MOVES, ScreenSpaceDodge, gameplay_hud_visible, pause_menu_visible
 from game_bridge import VampireSurvivorsBridge
 from xp_reward import (
@@ -32,6 +33,8 @@ from upgrade_policy import (
 DATA_PATH = Path(__file__).parent / "data" / "vision_policy.json"
 MENU_POLL_INTERVAL = .15
 MENU_POST_CLICK_DELAY = .30
+# Poe's card: fourth column, second row of the Character Selection grid.
+POE_CARD = (.645, .455)
 SCREEN_HEARTBEAT_INTERVAL = 2.0
 SCREEN_PREVIEW_INTERVAL = 3.0
 UNKNOWN_SCREEN_OCR_INTERVAL = 5.0
@@ -213,12 +216,11 @@ def start_configured_run(
     bridge: VampireSurvivorsBridge, timeout: float, *, allow_active: bool = False,
     reporter: ScreenStatusReporter | None = None, require_fresh: bool = False,
 ) -> None:
-    """Navigate title → Gennaro → Inlaid Library → gameplay, verifying each screen."""
+    """Navigate title → Poe → Inlaid Library → gameplay, verifying each screen."""
     deadline = time.monotonic() + timeout
     title_start_clicked = False
     title_splash_clicked = False
     run_start_clicked = False
-    character_clicked = False
     character_confirmed = False
     library_clicked = False
     mad_forest_clicked = False
@@ -227,6 +229,7 @@ def start_configured_run(
     unlock_back_last_attempt = 0.0
     last_message = None
     while time.monotonic() < deadline:
+        stop_request.check()
         if not bridge.is_foreground():
             message = "focus-required: click Vampire Survivors; waiting without input"
             if reporter is not None:
@@ -245,7 +248,6 @@ def start_configured_run(
                     title_start_clicked = False
                     title_splash_clicked = False
                     run_start_clicked = False
-                    character_clicked = False
                     character_confirmed = False
                     library_clicked = False
                     mad_forest_clicked = False
@@ -263,7 +265,7 @@ def start_configured_run(
                 if reporter is not None:
                     reporter.publish(frame, "gameplay")
                 if allow_active or run_start_clicked:
-                    print("ready: configured Gennaro / Inlaid Library run is active", flush=True)
+                    print("ready: configured Poe / Inlaid Library run is active", flush=True)
                     return
                 raise RuntimeError(
                     "Gameplay is already active. Start the new run from the title menu "
@@ -310,7 +312,6 @@ def start_configured_run(
                 title_start_clicked = False
                 title_splash_clicked = False
                 run_start_clicked = False
-                character_clicked = False
                 character_confirmed = False
                 library_clicked = False
                 mad_forest_clicked = False
@@ -318,17 +319,18 @@ def start_configured_run(
                 last_message = None
                 continue
             if "characterselection" in screen:
-                if not character_clicked:
-                    if click_ocr_label(bridge, frame, "Gennaro", (.645, .28), (screen_text, screen_lines)):
-                        character_clicked = True
-                        message = "selection: chose Gennaro"
+                if not character_confirmed:
+                    # Windows OCR cannot read the names on most grid cards, so
+                    # check the selected character's full name in the details.
+                    if "poeratcho" not in screen:
+                        bridge.click_client(*POE_CARD)
+                        message = "selection: choosing Poe"
+                        time.sleep(MENU_POST_CLICK_DELAY)
                     else:
-                        message = "selection: waiting for the Gennaro card"
-                elif not character_confirmed:
-                    if not click_ocr_label(bridge, frame, "Confirm", (.824, .93), (screen_text, screen_lines)):
-                        bridge.click_client(.824, .93)
-                    character_confirmed = True
-                    message = "selection: confirmed Gennaro"
+                        if not click_ocr_label(bridge, frame, "Confirm", (.824, .93), (screen_text, screen_lines)):
+                            bridge.click_client(.824, .93)
+                        character_confirmed = True
+                        message = "selection: confirmed Poe"
                 elif not library_clicked:
                     if not stage_checkbox_checked(frame, "Inlaid Library"):
                         bridge.click_client(.752, .261)
@@ -349,7 +351,7 @@ def start_configured_run(
                     if not start_button_clicked:
                         bridge.click_client(.824, .93)
                     run_start_clicked = True
-                    message = "selection: starting Gennaro in Inlaid Library"
+                    message = "selection: starting Poe in Inlaid Library"
             elif "stageselection" in screen:
                 if not library_clicked:
                     if click_ocr_label(bridge, frame, "Inlaid Library", (.365, .417), (screen_text, screen_lines)):
@@ -414,6 +416,7 @@ def return_to_title_after_death(
     splash_clicked = False
     last_message = None
     while time.monotonic() < deadline:
+        stop_request.check()
         if not bridge.is_foreground():
             message = "restart: focus the game; waiting without input"
             if reporter is not None:
@@ -575,7 +578,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--control", action="store_true", help="allow movement input")
     parser.add_argument("--full-run", action="store_true",
-                        help="select Gennaro and Inlaid Library, learn, and restart after death")
+                        help="select Poe and Inlaid Library, learn, and restart after death")
     parser.add_argument("--attach", action="store_true",
                         help="with --full-run, accept an already active run as the first run")
     parser.add_argument("--deep-learning", action="store_true",
@@ -629,12 +632,14 @@ def main() -> None:
     if args.report_path:
         args.report_path.parent.mkdir(parents=True, exist_ok=True)
 
+    stop_request.clear()
     screen_reporter = ScreenStatusReporter(args.report_path)
     screen_reporter.publish(None, "starting")
     bridge = VampireSurvivorsBridge()
     dqn = None
     dqn_state = None
     pending_dqn: tuple[object, int] | None = None
+    carried_reward = 0.0  # Earned on menus while a move waits for its next frame.
     if args.deep_learning:
         from dqn_policy import DQN_MOVE_INDICES, VisualDQN
         dqn = VisualDQN(args.checkpoint)
@@ -736,7 +741,7 @@ def main() -> None:
         )
 
     def save_dqn() -> None:
-        dqn.save()
+        dqn.save(replay=True)
         print(f"deep-learning-saved: steps={dqn.steps}, updates={dqn.updates}, "
               f"checkpoint={dqn.checkpoint}", flush=True)
 
@@ -764,6 +769,7 @@ def main() -> None:
         ready_deadline = time.monotonic() + args.focus_timeout
         waiting_message = None
         while True:
+            stop_request.check()
             if time.monotonic() >= ready_deadline:
                 raise RuntimeError(
                     "Vampire Survivors did not reach foreground active play "
@@ -830,12 +836,14 @@ def main() -> None:
         end_choice_deadline: float | None = None
         print("elapsed_s,xp_fill,health_fill,action,danger,kills,kill_reward,xp_reward,level_reward,chest_reward,lamp_reward,chicken_reward,damage_penalty,total,state", flush=True)
         while True:
+            stop_request.check()
             if args.control and not bridge.is_foreground():
                 screen_reporter.publish(None, "focus-required")
                 bridge.release_all()
                 action = None
                 if focus_lost_since is None:
                     dqn_state = pending_dqn = None
+                    carried_reward = 0.0
                     tracker.reset()
                     focus_lost_since = time.monotonic()
                     print("focus-lost: movement released; checking whether play needs pausing", flush=True)
@@ -941,19 +949,26 @@ def main() -> None:
                         means[choice] += (total - means[choice]) / counts[choice]
                         policy.update_learning_stats(counts, means)
                 if dqn is not None:
-                    terminal = game_over or level_up or chest_prompt_event
+                    # Only death ends an episode. Level-up and chest menus
+                    # pause the run, so their reward is added to the move that
+                    # led there and it completes when play resumes.
                     if active:
                         dqn_state = (dqn.reset(frame) if dqn_state is None
                                      else dqn.advance(frame))
-                    elif terminal and pending_dqn is not None:
+                    elif game_over and pending_dqn is not None:
                         dqn_state = dqn.advance(frame)
-                    if pending_dqn is not None and (active or terminal):
-                        old_state, old_action = pending_dqn
-                        loss = dqn.observe(old_state, old_action, total, dqn_state, terminal)
-                        if loss is not None:
-                            print(f"dqn-update:steps={dqn.steps},updates={dqn.updates},"
-                                  f"loss={loss:.4f},epsilon={dqn.epsilon:.3f}", flush=True)
-                        pending_dqn = None
+                    if pending_dqn is not None:
+                        if active or game_over:
+                            old_state, old_action = pending_dqn
+                            loss = dqn.observe(old_state, old_action, carried_reward + total,
+                                               dqn_state, game_over)
+                            if loss is not None:
+                                print(f"dqn-update:steps={dqn.steps},updates={dqn.updates},"
+                                      f"loss={loss:.4f},epsilon={dqn.epsilon:.3f}", flush=True)
+                            pending_dqn = None
+                            carried_reward = 0.0
+                        else:
+                            carried_reward += total
                 if active or state != last_state:
                     write_progress_report(
                         args.report_path, "progress", run_id=run_id,
@@ -988,9 +1003,6 @@ def main() -> None:
                 )
                 print(f"{elapsed:.2f},-,-,-,-,-,0,0,0,0,0,0,{state}", flush=True)
                 tracker.reset()
-            if not active:
-                dqn_state = pending_dqn = None
-
             if evidence_run_dir and (elapsed >= next_evidence or state != last_state):
                 output = evidence_run_dir / f"{elapsed:06.2f}-{state}.jpg"
                 if not cv2.imwrite(str(output), frame):
@@ -1045,7 +1057,7 @@ def main() -> None:
                         break
                     if dqn is not None and learning_enabled:
                         dqn.save()
-                    print(f"run-restart: completed={completed_runs}; preparing next Gennaro / Inlaid Library run", flush=True)
+                    print(f"run-restart: completed={completed_runs}; preparing next Poe / Inlaid Library run", flush=True)
                     return_to_title_after_death(
                         bridge, args.focus_timeout, reporter=screen_reporter,
                     )
@@ -1074,6 +1086,7 @@ def main() -> None:
                     over_state_cache = False
                     dqn_state = None
                     pending_dqn = None
+                    carried_reward = 0.0
                     action = None
                     last_state = None
                     next_evidence = 0.0
@@ -1130,6 +1143,7 @@ def main() -> None:
                         bridge.release_all()
                         action = None
                         dqn_state = pending_dqn = None
+                        carried_reward = 0.0
                         tracker.reset()
                         previous_time = time.monotonic()
                         print(
@@ -1160,4 +1174,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("stopped: progress saved", flush=True)
+        raise SystemExit(130)

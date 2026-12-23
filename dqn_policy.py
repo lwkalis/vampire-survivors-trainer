@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 import random
+import zipfile
 
 import cv2
 import numpy as np
@@ -101,6 +102,8 @@ class VisualDQN:
         self.updates = 0
         self.frames: deque[np.ndarray] = deque(maxlen=STACK_SIZE)
         self.replay: deque[Transition] = deque(maxlen=replay_capacity)
+        self.replay_path = checkpoint.with_suffix(".replay.npz")
+        self._replay_loaded = False
         self.online = QNetwork().to(self.device)
         self.target = QNetwork().to(self.device)
         self.target.load_state_dict(self.online.state_dict())
@@ -138,6 +141,8 @@ class VisualDQN:
         self, state: np.ndarray, action: int, reward: float,
         next_state: np.ndarray, done: bool,
     ) -> float | None:
+        if not self._replay_loaded:
+            self._load_replay()
         self.replay.append(Transition(state.copy(), action, float(reward),
                                       next_state.copy(), done))
         if len(self.replay) < max(self.batch_size, self.warmup):
@@ -166,7 +171,7 @@ class VisualDQN:
             self.target.load_state_dict(self.online.state_dict())
         return float(loss.detach().cpu())
 
-    def save(self) -> None:
+    def save(self, *, replay: bool = False) -> None:
         self.checkpoint.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.checkpoint.with_suffix(".tmp")
         torch.save({
@@ -177,6 +182,41 @@ class VisualDQN:
             "updates": self.updates,
         }, temporary)
         temporary.replace(self.checkpoint)
+        if replay:
+            self._save_replay()
+
+    def _save_replay(self) -> None:
+        # Without a load, saving would replace the stored memory with nothing.
+        if not self._replay_loaded or not self.replay:
+            return
+        # The next state is the state shifted by one frame, so only its newest
+        # frame needs storing.
+        temporary = self.replay_path.with_name(self.replay_path.stem + ".tmp.npz")
+        np.savez_compressed(
+            temporary,
+            states=np.stack([t.state for t in self.replay]),
+            next_frames=np.stack([t.next_state[-1] for t in self.replay]),
+            actions=np.array([t.action for t in self.replay], dtype=np.int64),
+            rewards=np.array([t.reward for t in self.replay], dtype=np.float32),
+            dones=np.array([t.done for t in self.replay], dtype=bool),
+        )
+        temporary.replace(self.replay_path)
+
+    def _load_replay(self) -> None:
+        self._replay_loaded = True
+        if not self.replay_path.exists():
+            return
+        try:
+            with np.load(self.replay_path) as saved:
+                columns = [saved[name] for name in
+                           ("states", "actions", "rewards", "next_frames", "dones")]
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            print(f"deep-learning: could not load replay memory: {exc}", flush=True)
+            return
+        for state, action, reward, next_frame, done in zip(*columns):
+            next_state = np.concatenate((state[1:], next_frame[None]))
+            self.replay.append(Transition(state, int(action), float(reward),
+                                          next_state, bool(done)))
 
     def _load_checkpoint(self) -> None:
         if not self.checkpoint.exists():

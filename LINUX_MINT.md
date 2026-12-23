@@ -52,7 +52,7 @@ access: [PyTorch Start Locally](https://pytorch.org/get-started/locally/).
    python -B -u ./train_agent.py --full-run --deep-learning
    ```
 
-The controller selects Gennaro and Inlaid Library, then repeats runs after
+The controller selects Poe and Inlaid Library, then repeats runs after
 death. Press **Ctrl+C** in that terminal to stop; the checkpoint is saved on
 exit and at run end. The first run should be observed to confirm that OCR picks
 the intended upgrade cards and that screen clicks align at the VM's resolution.

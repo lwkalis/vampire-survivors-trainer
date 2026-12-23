@@ -1,7 +1,5 @@
-param(
-    [Parameter(Mandatory = $true)]
-    [string]$ImagePath
-)
+# Read image paths from stdin, one per line, and answer each with one line of
+# JSON. Staying alive avoids paying PowerShell's start-up cost on every read.
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -28,6 +26,13 @@ function Wait-WinRT([object]$Operation, [type]$ResultType) {
     return $task.GetAwaiter().GetResult()
 }
 
+$stage = 'create OCR engine'
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) {
+    throw 'Windows OCR has no recognizer for the current user languages.'
+}
+
+function Read-Image([string]$ImagePath) {
 $path = [System.IO.Path]::GetFullPath($ImagePath)
 $stage = 'open image stream'
 Write-Verbose $stage
@@ -39,12 +44,6 @@ $decoder = Wait-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($st
 $stage = 'convert software bitmap'
 Write-Verbose $stage
 $bitmap = Wait-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-$stage = 'create OCR engine'
-Write-Verbose $stage
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if ($null -eq $engine) {
-    throw 'Windows OCR has no recognizer for the current user languages.'
-}
 $stage = 'recognize image text'
 Write-Verbose $stage
 $result = Wait-WinRT ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
@@ -74,11 +73,27 @@ $lines = @(
         }
     }
 )
+$stream.Dispose()
+$netStream.Dispose()
 [pscustomobject]@{
     width = [double]$bitmap.PixelWidth
     height = [double]$bitmap.PixelHeight
     text = [string]$result.Text
     lines = $lines
 } | ConvertTo-Json -Depth 6 -Compress
-$stream.Dispose()
-$netStream.Dispose()
+$bitmap.Dispose()
+}
+
+$utf8 = New-Object System.Text.UTF8Encoding $false
+$reader = New-Object System.IO.StreamReader ([Console]::OpenStandardInput()), $utf8
+$writer = New-Object System.IO.StreamWriter ([Console]::OpenStandardOutput()), $utf8
+$writer.AutoFlush = $true
+$writer.WriteLine('ready')
+while ($null -ne ($imagePath = $reader.ReadLine())) {
+    try {
+        $answer = Read-Image $imagePath
+    } catch {
+        $answer = @{ error = [string]$_.Exception.Message } | ConvertTo-Json -Compress
+    }
+    $writer.WriteLine($answer)
+}
